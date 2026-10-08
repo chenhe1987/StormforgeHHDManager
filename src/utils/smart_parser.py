@@ -233,7 +233,15 @@ class SmartParser:
         return attributes
 
     @staticmethod
-    def get_summary(attributes, history_entry=None):
+    def get_summary(attributes, history_entry=None, is_ssd=None):
+        """生成健康摘要。
+
+        is_ssd: 该盘是否为固态盘。True=SSD/NVMe、False=机械盘、None=未知。
+            **0xE7(SSD 剩余寿命) 只对固态盘作为判级依据**：
+            实测 HGST HUH721010ALE6xx 等机械盘的 0xE7 恒为 0（厂商私有含义），
+            旧逻辑把它当"SSD 寿命 0%"，导致 0 重映射/0 待处理的健康机械盘被
+            反复报"硬盘健康异常!"（v1.3.91 用户报告，见 docs/RELEASE_1.3.92.md）。
+        """
         summary = {
             "temp": None,
             "reallocated": None, # Use None to indicate missing
@@ -433,9 +441,23 @@ class SmartParser:
             status = "Warning"
             advices.append(f"NVMe 寿命已消耗 {summary['percent_used']}%，接近设计寿命终点，建议近期更换。")
             
-        if summary["ssd_life_left"] is not None and summary["ssd_life_left"] < 10:
-             status = "Warning"
-             advices.append(f"SSD 剩余寿命仅剩 {summary['ssd_life_left']}%，请务必及时备份数据。")
+        life = summary["ssd_life_left"]
+        if life is not None and life < 10:
+            if is_ssd is False:
+                # 机械盘：0xE7 是厂商私有含义，不作为寿命判据（否则会误报健康异常）
+                advices.append(
+                    f"该盘报告的 SMART 0xE7 数值为 {life}；机械硬盘上此属性为厂商私有含义，"
+                    f"不作为寿命判据（已忽略，不影响健康判定）。"
+                )
+            elif is_ssd is None and life == 0:
+                # 媒体类型未知且数值为 0：实测机械盘常见，判为厂商私有含义更安全
+                advices.append(
+                    "该盘报告的 SMART 0xE7 为 0 且无法确认是否为固态盘；"
+                    "该属性在机械盘上为厂商私有含义，故不作为寿命判据。"
+                )
+            else:
+                status = "Warning"
+                advices.append(f"SSD 剩余寿命仅剩 {life}%，请务必及时备份数据。")
 
         if summary["crc_errors"] is not None and summary["crc_errors"] > 0:
             count = summary["crc_errors"]
@@ -458,6 +480,7 @@ class SmartParser:
             advices.append("硬盘各项指标正常，目前运行状态良好。建议保持良好的散热和稳定的供电。")
 
         summary["status"] = status
+        summary["media_is_ssd"] = is_ssd
         summary["health_advice"] = "\n".join(advices)
         summary["power_info"] = power_str
         

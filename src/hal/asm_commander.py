@@ -9,6 +9,45 @@ from .win32_api import (
     ATA_FLAGS_DRDY_REQUIRED, ATA_FLAGS_DATA_IN
 )
 
+# Win32 错误码（本模块只用这几个，避免依赖 win32_api 是否导出）
+ERROR_FILE_NOT_FOUND = 2
+ERROR_NOT_READY = 21
+ERROR_NOT_SUPPORTED = 50
+ERROR_IO_DEVICE = 1117
+
+# 盘处于休眠/停转、或刚上电时，桥接芯片会以"未就绪"类 sense 回绝命令。
+# 这是正常状态而不是故障：旧逻辑把它们按 ERROR 打印，用户翻日志会以为硬盘坏了
+# （实测单个报告里 SCSI Status 2 / Sense 3A 有 100+ 条，见 docs/RELEASE_1.3.92.md）。
+_NORMAL_NOT_READY_REASONS = {
+    (0x02, 0x3A): "盘处于休眠/停转状态（MEDIUM NOT PRESENT），属正常",
+    (0x02, 0x04): "磁盘正在起转（BECOMING READY），稍后重试即可",
+    (0x06, 0x29): "设备刚上电/复位（UNIT ATTENTION: POWER ON, RESET），稍后重试即可",
+    (0x06, 0x28): "介质可能已更换（UNIT ATTENTION: MEDIUM MAY HAVE CHANGED），稍后重试即可",
+}
+
+
+def describe_not_ready_sense(sense):
+    """判断 sense 是否属于"设备未就绪"的正常情况，返回 (是否正常, 说明)。
+
+    支持 descriptor(0x72/0x73) 与 fixed(0x70/0x71) 两种格式。
+    """
+    if not sense:
+        return False, ""
+    data = bytes(sense)
+    if len(data) >= 4 and data[0] in (0x72, 0x73):
+        key, asc, ascq = data[1] & 0x0F, data[2], data[3]
+    elif len(data) >= 14 and data[0] in (0x70, 0x71):
+        key, asc, ascq = data[2] & 0x0F, data[12], data[13]
+    else:
+        return False, ""
+    reason = _NORMAL_NOT_READY_REASONS.get((key, asc))
+    if reason:
+        return True, reason
+    if key == 0x02:      # NOT READY：一律按"设备未就绪"处理，不当作硬盘故障
+        return True, f"设备未就绪（NOT READY, ASC/ASCQ={asc:02X}/{ascq:02X}），稍后重试即可"
+    return False, ""
+
+
 class ASMCommander:
     def __init__(self, drive_index, model_hint=None, serial_hint=None, existing_handle=None):
         self.drive_index = drive_index
@@ -208,7 +247,13 @@ class ASMCommander:
 
             sense_hex = sense.hex()
             cdb_hex = "".join([f"{b:02X}" for b in cdb])
-            logging.error(f"Drive {self.drive_index}: SCSI Status {sptdw.sptd.ScsiStatus}, CDB: {cdb_hex}, Sense: {sense_hex}")
+            normal, reason = describe_not_ready_sense(sense)
+            if normal:
+                # 休眠/未就绪不是故障，避免刷 ERROR 让用户误以为硬盘坏了
+                logging.info(f"Drive {self.drive_index}: {reason} "
+                             f"(SCSI Status {sptdw.sptd.ScsiStatus}, CDB: {cdb_hex}, Sense: {sense_hex})")
+            else:
+                logging.error(f"Drive {self.drive_index}: SCSI Status {sptdw.sptd.ScsiStatus}, CDB: {cdb_hex}, Sense: {sense_hex}")
             return False, 0
             
         return True, bytes_returned
@@ -260,7 +305,12 @@ class ASMCommander:
         )
         
         if not result:
-            logging.warning(f"Drive {self.drive_index}: IOCTL_ATA_PASS_THROUGH failed. Error: {error_code} ({hex(error_code)})")
+            hint = ""
+            if error_code == ERROR_NOT_SUPPORTED:
+                hint = "（该通道不支持 ATA PASS-THROUGH，通常仍可用 SCSI 通道读取，属正常）"
+            elif error_code in (ERROR_NOT_READY, ERROR_IO_DEVICE, ERROR_FILE_NOT_FOUND):
+                hint = "（设备未就绪/已停转，属正常；起转后再读即可）"
+            logging.warning(f"Drive {self.drive_index}: IOCTL_ATA_PASS_THROUGH failed. Error: {error_code} ({hex(error_code)}){hint}")
             return False, 0
             
         if data_buffer:

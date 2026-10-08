@@ -475,6 +475,26 @@ QMessageBox QLabel {
 }
 """
 
+def unmanaged_external_disks(data, whitelist):
+    """挑出"外置、有 managed_id、但不在白名单里"的盘。
+
+    这些盘不会被读取健康状态，**关机时也不会被停转**——必须在界面上说清楚。
+    （白名单按 pnp_id|桥接序列号 记录，换柜子/换 USB 口/换盘位后会整体失效。）
+    """
+    from src.core.disk_whitelist import is_external_disk
+    whitelist = set(whitelist or ())
+    result = []
+    for disk in data or []:
+        if not disk.get("is_removable"):
+            continue
+        managed_id = disk.get("managed_id") or ""
+        if not managed_id or managed_id in whitelist:
+            continue
+        if is_external_disk(disk):
+            result.append(disk)
+    return result
+
+
 class MainWindow(QMainWindow):
     # Signal to update UI from background thread
     update_data_signal = Signal(list)
@@ -495,7 +515,9 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.91"
+        self.version = "1.3.92"
+        # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
+        self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
         self.resize(1220, 800)
         self.setMinimumSize(1040, 680)
@@ -1250,6 +1272,52 @@ class MainWindow(QMainWindow):
     def emit_update_signal(self, data):
         self.update_data_signal.emit(data)
 
+    HINT_NORMAL_TEXT = "勾选硬盘前的“纳入管理”，程序才会读取状态或执行休眠、弹出。"
+    HINT_NORMAL_STYLE = "color: #aaaaaa; font-size: 13px; padding: 2px 16px 10px 16px;"
+    HINT_WARN_STYLE = "color: #ffcc66; font-size: 13px; font-weight: bold; padding: 2px 16px 10px 16px;"
+
+    def _update_unmanaged_hint(self, data):
+        """未纳入管理的外置盘：在侧栏明确提示「关机时不会停转它们」。
+
+        为什么需要：白名单按 pnp_id|桥接序列号 记录，换硬盘柜/换 USB 口/换盘位后
+        会整体失效。此时关机停转是"静默不做任何事"——只在关机服务日志里留一行
+        WARNING，用户根本看不到（本机实测：关机时 10 个设备全不匹配，一次也没停转）。
+        """
+        if not hasattr(self, "disk_list_hint"):
+            return
+        try:
+            unmanaged = unmanaged_external_disks(
+                data, self.config_manager.get_managed_disk_whitelist())
+        except Exception as exc:
+            logging.warning(f"统计未纳入管理的外置盘失败: {exc}")
+            return
+
+        if not unmanaged:
+            self.disk_list_hint.setText(self.HINT_NORMAL_TEXT)
+            self.disk_list_hint.setStyleSheet(self.HINT_NORMAL_STYLE)
+            self._unmanaged_hint_key = ()
+            return
+
+        names = "、".join((d.get("model") or "未知型号")[:20] for d in unmanaged[:3])
+        suffix = f" 等 {len(unmanaged)} 块" if len(unmanaged) > 3 else ""
+        self.disk_list_hint.setText(
+            f"⚠ 有 {len(unmanaged)} 块外置硬盘未纳入管理（{names}{suffix}）："
+            f"关机时不会为它们停转，也不读取健康状态。勾选“纳入管理”后生效。"
+        )
+        self.disk_list_hint.setStyleSheet(self.HINT_WARN_STYLE)
+
+        key = tuple(sorted(d.get("managed_id") or "" for d in unmanaged))
+        if self._unmanaged_hint_key != key:
+            self._unmanaged_hint_key = key
+            try:
+                self.show_notification(
+                    "硬盘柜管理提示",
+                    f"检测到 {len(unmanaged)} 块外置硬盘未纳入管理，关机时不会被停转。\n"
+                    f"如需在关机时停转它们，请在左侧列表勾选“纳入管理”。",
+                )
+            except Exception as exc:
+                logging.warning(f"未纳入管理提示发送失败: {exc}")
+
     @Slot(list)
     def handle_data_update(self, data):
         logging.info(f"UI 收到数据更新: {len(data)} 条记录")
@@ -1274,7 +1342,7 @@ class MainWindow(QMainWindow):
         data.sort(key=lambda x: (not x.get("is_removable", False), x.get("index", 0)))
         
         self.disk_data = data
-        
+        self._update_unmanaged_hint(data)
         # 记录当前选中的硬盘序列号，以便刷新后恢复选中
         selected_serial = None
         current_item = self.sidebar.currentItem()

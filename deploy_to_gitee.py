@@ -415,11 +415,22 @@ def main():
         }
     }
 
-    # 获取当前版本的日志
-    log_info = changelogs.get(release_tag, {
-        "name": f"{release_tag} Release",
-        "body": f"## {release_tag} 更新日志\n\n暂无详细更新日志。"
-    })
+    # 获取当前版本的日志：
+    # 优先用 docs/RELEASE_<版本>.md（与 GitHub 脚本共用同一份说明，保证两站一致），
+    # 没有该文件时退回下面的 changelogs 字典。
+    note_file = Path(__file__).resolve().parent / "docs" / f"RELEASE_{release_tag.lstrip('v')}.md"
+    if note_file.exists():
+        default_info = changelogs.get(release_tag, {})
+        log_info = {
+            "name": default_info.get("name", f"{release_tag} - 疾风知硬盘柜管理程序"),
+            "body": note_file.read_text(encoding="utf-8"),
+        }
+        print(f"使用发行说明文件: {note_file}")
+    else:
+        log_info = changelogs.get(release_tag, {
+            "name": f"{release_tag} Release",
+            "body": f"## {release_tag} 更新日志\n\n暂无详细更新日志。"
+        })
 
     print(f"\n正在更新 Release {release_tag}...")
     release_name = log_info["name"]

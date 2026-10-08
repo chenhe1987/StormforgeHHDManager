@@ -11,6 +11,10 @@ from src.core.config_manager import ConfigManager
 from src.core.disk_whitelist import disk_id
 
 class MonitorService(threading.Thread):
+    # 同类健康告警的重复提醒间隔：这段时间内数值没变化就不再重复弹窗
+    # （v1.3.91 实测同一条件 3 小时内弹了 8 次）
+    HEALTH_NOTICE_REPEAT_SECONDS = 6 * 3600
+
     def __init__(self, callback_notify=None, callback_update_ui=None):
         super().__init__()
         self.daemon = True
@@ -30,6 +34,10 @@ class MonitorService(threading.Thread):
         
         self.disk_health_status = {} # {serial: summary}
         self.disk_last_check_times = {} # {serial: timestamp}
+        # 固态/机械判定缓存 {disk_index: bool}（媒体类型不会变，查一次即可）
+        self._media_ssd_cache = {}
+        # 健康告警去重 {serial: ((status, reallocated, pending, crc, life), 上次通知时间)}
+        self._health_notice_state = {}
         # 从持久化配置加载休眠状态（跨程序重启保持）
         persisted = []
         if self.config_manager:
@@ -444,7 +452,10 @@ class MonitorService(threading.Thread):
                         current_serial = disk_info["serial"]
                         history_entry = self.history_manager.get_disk_history(current_serial)
                         
-                        summary = SmartParser.get_summary(attributes, history_entry)
+                        summary = SmartParser.get_summary(
+                            attributes, history_entry,
+                            is_ssd=self._detect_media_is_ssd(disk, is_nvme, attributes),
+                        )
                         self.disk_health_status[current_serial] = summary
                         
                         # Update persistent history
@@ -476,9 +487,26 @@ class MonitorService(threading.Thread):
                         ]
                         
                         if summary["status"] != "Healthy":
-                            msg = f"硬盘健康异常! ({disk_info['model']})\n状态: {summary['status']}\n重映射扇区: {summary['reallocated']}\n待处理扇区: {summary['pending']}"
-                            if self.callback_notify:
-                                self.callback_notify("硬盘 SMART 预警", msg)
+                            signature = (summary["status"], summary["reallocated"],
+                                         summary["pending"], summary["crc_errors"],
+                                         summary.get("ssd_life_left"))
+                            now = time.time()
+                            notice_state = getattr(self, "_health_notice_state", None)
+                            if notice_state is None:
+                                notice_state = self._health_notice_state = {}
+                            prev = notice_state.get(current_serial)
+                            if (prev and prev[0] == signature
+                                    and now - prev[1] < self.HEALTH_NOTICE_REPEAT_SECONDS):
+                                # 同一块盘、同样的数值：不重复打扰（数值一变就会再提醒）
+                                logging.info(
+                                    "健康告警数值未变化，跳过重复通知: %s %s（上次 %d 分钟前）",
+                                    disk_info["model"], signature, (now - prev[1]) // 60,
+                                )
+                            else:
+                                notice_state[current_serial] = (signature, now)
+                                msg = f"硬盘健康异常! ({disk_info['model']})\n状态: {summary['status']}\n重映射扇区: {summary['reallocated']}\n待处理扇区: {summary['pending']}"
+                                if self.callback_notify:
+                                    self.callback_notify("硬盘 SMART 预警", msg)
                     else:
                         logging.warning(f"无法读取硬盘 {disk.index} 的数据")
                         # 区分“盘在休眠/未起转”与“真的读取失败”：
@@ -591,6 +619,57 @@ class MonitorService(threading.Thread):
             merged.append(u)
 
         return merged
+
+    def _detect_media_is_ssd(self, disk, is_nvme, attributes=None):
+        """判断该盘是否固态盘（True / False / None=未知），结果缓存。
+
+        为什么需要：SMART 0xE7 是"SSD 剩余寿命"，只对固态盘有意义。机械盘的 0xE7
+        是厂商私有含义——实测 HGST HUH721010ALE6xx 恒为 0，旧逻辑按"寿命仅剩 0%"
+        判 Warning，于是 0 重映射/0 待处理的健康机械盘被反复报"硬盘健康异常!"
+        （用户上报，见 docs/RELEASE_1.3.92.md）。
+
+        判定顺序：NVMe → Windows 存储层 MediaType/SpindleSpeed → 型号特征 →
+        SMART 属性特征（0x03 起转时间 / 0x04 启停计数 是机械盘特征）。
+        """
+        index = getattr(disk, "index", None)
+        cache = getattr(self, "_media_ssd_cache", None)
+        if cache is None:                     # 兼容不走 __init__ 的构造路径（测试/工具脚本）
+            cache = self._media_ssd_cache = {}
+        if index is not None and index in cache:
+            return cache[index]
+
+        result = True if is_nvme else self._query_media_type(index)
+        if result is None:
+            model = (getattr(disk, "model", "") or "").upper()
+            if any(tok in model for tok in ("SSD", "NVME", "M.2", "固态")):
+                result = True
+        if result is None and attributes:
+            ids = {attr.id for attr in attributes}
+            if 0x03 in ids or 0x04 in ids:
+                result = False
+        if result is not None and index is not None:
+            cache[index] = result
+        return result
+
+    @staticmethod
+    def _query_media_type(index):
+        """问 Windows 存储层：MediaType 4=SSD、3=HDD；查不到返回 None。"""
+        if index is None:
+            return None
+        try:
+            import wmi
+            w = wmi.WMI(namespace="root/Microsoft/Windows/Storage")
+            for pd in w.MSFT_PhysicalDisk(DeviceId=str(index)):
+                media = int(getattr(pd, "MediaType", 0) or 0)
+                if media == 4:
+                    return True
+                if media == 3:
+                    return False
+                if int(getattr(pd, "SpindleSpeed", 0) or 0) > 0:
+                    return False
+        except Exception as exc:
+            logging.debug("查询媒体类型失败（磁盘 %s）: %s", index, exc)
+        return None
 
     def _heal_serial_exclusion(self, real_serial, disk):
         """读到了真实序列号 → 这块盘现在就在位 → 解除它的"已弹出/休眠"屏蔽。
