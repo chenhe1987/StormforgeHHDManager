@@ -99,6 +99,12 @@ def make_monitor(disks, whitelist=(), sleeping=(), config=None):
     m.next_disks = None
     m._device_fingerprints = {}
     m._pending_bay_changes = set()
+    # v1.3.94 新增状态：失败退避 / 盘位真实序列号 / 告警去重 / 媒体类型缓存
+    m._probe_backoff = {}
+    m._bay_real_serials = {}
+    m._health_notice_state = {}
+    m._media_ssd_cache = {}
+    m._manual_refresh_pending = False
 
     def fake_get(force=False):
         m.enumerations.append(bool(force))

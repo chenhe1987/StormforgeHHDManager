@@ -10,10 +10,60 @@ from src.core.history_manager import HistoryManager
 from src.core.config_manager import ConfigManager
 from src.core.disk_whitelist import disk_id
 
+def _probe_state(monitor):
+    """失败退避表（模块级：兼容用 SimpleNamespace 构造 monitor 的 unbound 调用）。"""
+    backoff = getattr(monitor, "_probe_backoff", None)
+    if backoff is None:
+        backoff = {}
+        monitor._probe_backoff = backoff
+    return backoff
+
+
+def _bay_identity_state(monitor):
+    """盘位真实序列号记忆表（模块级，理由同上）。"""
+    bay_serials = getattr(monitor, "_bay_real_serials", None)
+    if bay_serials is None:
+        bay_serials = {}
+        monitor._bay_real_serials = bay_serials
+    return bay_serials
+
+
+def _set_probe_backoff(monitor, serial, status, now, failures=None):
+    """记录一个盘位读取失败；连续失败达到阈值后暂停检测一段时间。
+
+    无介质/未就绪的盘位每轮要空转 19~45 秒（四种读取方法各自 6 秒超时），
+    不退避会把周期扫描拖长、并让手动刷新看起来"卡死"。
+    """
+    if not serial:
+        return
+    backoff = _probe_state(monitor)
+    previous = backoff.get(serial, (0, 0, status))
+    count = (previous[0] + 1) if failures is None else max(previous[0] + 1, failures)
+    if count < MonitorService.PROBE_BACKOFF_FAILURES and failures is None:
+        backoff[serial] = (count, 0, status)
+        return
+    next_try = now + MonitorService.PROBE_BACKOFF_SECONDS
+    backoff[serial] = (count, next_try, status)
+    logging.warning("盘位 %s 连续 %d 次读取失败（%s），暂停检测 %d 秒",
+                    serial, count, status, MonitorService.PROBE_BACKOFF_SECONDS)
+
+
+def _clear_probe_backoff(monitor, serial):
+    if serial and _probe_state(monitor).pop(serial, None):
+        logging.info("盘位 %s 恢复正常读取，解除失败退避", serial)
+
+
 class MonitorService(threading.Thread):
     # 同类健康告警的重复提醒间隔：这段时间内数值没变化就不再重复弹窗
     # （v1.3.91 实测同一条件 3 小时内弹了 8 次）
     HEALTH_NOTICE_REPEAT_SECONDS = 6 * 3600
+
+    # 连续读取失败的盘位退避时长（秒）：实测一个"无介质/未就绪"盘位每轮要空转
+    # 19~45 秒（SAT-16/SAT-12/ATA/WMI 各 6 秒超时），不退避会把手动刷新拖到"卡住"。
+    PROBE_BACKOFF_SECONDS = 300
+    PROBE_BACKOFF_FAILURES = 2
+    # 手动刷新等锁上限（秒）：超时即返回"后台忙"，不要无限期挂住按钮
+    MANUAL_REFRESH_LOCK_TIMEOUT = 20
 
     def __init__(self, callback_notify=None, callback_update_ui=None):
         super().__init__()
@@ -38,6 +88,13 @@ class MonitorService(threading.Thread):
         self._media_ssd_cache = {}
         # 健康告警去重 {serial: ((status, reallocated, pending, crc, life), 上次通知时间)}
         self._health_notice_state = {}
+        # 连续读取失败的盘位退避 {桥接序列号: (失败次数, 下次允许检测时间, 最后状态)}
+        self._probe_backoff = {}
+        # 每个盘位最近一次成功读到的真实 ATA 序列号 {桥接序列号: 真实序列号}
+        # 用于识别"同一盘位换了一块盘"，并作废旧盘残留的健康数据
+        self._bay_real_serials = {}
+        # 手动刷新正在等锁（定时调度应让路，避免饥饿）
+        self._manual_refresh_pending = False
         # 从持久化配置加载休眠状态（跨程序重启保持）
         persisted = []
         if self.config_manager:
@@ -146,6 +203,10 @@ class MonitorService(threading.Thread):
         if self.shutdown_mode:
             logging.info("关机静默模式下跳过定时磁盘检测")
             return
+        if getattr(self, "_manual_refresh_pending", False):
+            # 定时调度让路给手动刷新：否则长扫描一个接一个，手动刷新永远等不到锁
+            logging.info("手动刷新等待中，本轮定时检测让路")
+            return
 
         try:
             disks = self._get_cached_or_scan_disks(force=False)
@@ -205,20 +266,31 @@ class MonitorService(threading.Thread):
 
     def check_all_smart(self, force=False, target_disks=None):
         if self.removal_pending.is_set():
-            return
-        if not self.scan_lock.acquire(blocking=False):
-            if force:
-                # If forced (manual refresh), we wait for the lock
-                logging.info("等待其他扫描任务完成...")
-                self.scan_lock.acquire()
-            else:
-                logging.info("已有扫描任务在运行，跳过本次调度")
-                return
-        
+            return {"skipped": "removal_pending"}
+        if force:
+            # 手动刷新：标脏让定时调度让路，避免"扫描一个接一个，手动永远排不上"
+            self._manual_refresh_pending = True
         try:
-            self._check_all_smart_impl(force, target_disks)
+            if not self.scan_lock.acquire(blocking=False):
+                if force:
+                    # 手动刷新必须限时等待：遇到无响应盘时一轮扫描可能几十秒，
+                    # 无限等锁会让「刷新硬盘状态」按钮一直停在"正在刷新..."（实测卡住）。
+                    logging.info("手动刷新：等待后台扫描释放锁（最多 %s 秒）...",
+                                 self.MANUAL_REFRESH_LOCK_TIMEOUT)
+                    if not self.scan_lock.acquire(timeout=self.MANUAL_REFRESH_LOCK_TIMEOUT):
+                        logging.warning("手动刷新超时：后台扫描仍未结束（通常是有硬盘无响应）")
+                        return {"busy": True, "skipped": "lock_timeout"}
+                else:
+                    logging.info("已有扫描任务在运行，跳过本次调度")
+                    return {"skipped": "busy"}
+            try:
+                self._check_all_smart_impl(force, target_disks)
+            finally:
+                self.scan_lock.release()
+            return {"ok": True, "skipped": None}
         finally:
-            self.scan_lock.release()
+            if force:
+                self._manual_refresh_pending = False
 
     def _check_all_smart_impl(self, force=False, target_disks=None):
         logging.info("执行 SMART 健康检测...")
@@ -271,6 +343,40 @@ class MonitorService(threading.Thread):
 
             if serial in self.ejected_disks:
                 logging.info(f"跳过已弹出的硬盘: {disk.model} ({serial})")
+                continue
+
+            # 无介质/未就绪的盘位（桥接柜空盘位）：WMI 型号为空，ATA 命令会被回
+            # ILLEGAL REQUEST，四种读取方法各超时 6 秒 —— 实测每轮要空转 19~45 秒，
+            # 这正是"刷新硬盘状态卡住"的直接原因。直接给出状态并退避，不做无谓重试。
+            if not (disk.model or "").strip():
+                logging.info("盘位 %s (%s) 无介质/未就绪（型号为空），本轮不读取 SMART",
+                             disk.index, serial)
+                _set_probe_backoff(self, serial, "无介质/未就绪", current_time, failures=1)
+                ui_data.append({
+                    "index": disk.index, "model": "（空盘位/未就绪）",
+                    "serial": serial, "pnp_id": disk.pnp_id or "", "managed_id": managed_id,
+                    "interface": disk.interface_type or "Unknown",
+                    "is_removable": disk.is_removable, "status": "无介质/未就绪",
+                    "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
+                    "attributes": [],
+                })
+                continue
+
+            # 连续读取失败的盘位退避（避免每轮都为同一块无响应的盘空转几十秒）
+            backoff_entry = _probe_state(self).get(serial)
+            if backoff_entry and current_time < backoff_entry[1]:
+                remaining = int(backoff_entry[1] - current_time)
+                logging.debug("盘位 %s (%s) 处于失败退避中（还有 %d 秒，状态=%s），本轮跳过检测",
+                              disk.index, disk.model, remaining, backoff_entry[2])
+                ui_data.append({
+                    "index": disk.index, "model": disk.model,
+                    "serial": serial, "pnp_id": disk.pnp_id or "", "managed_id": managed_id,
+                    "interface": disk.interface_type or "Unknown",
+                    "is_removable": disk.is_removable,
+                    "status": f"{backoff_entry[2]}（{remaining // 60} 分后重试）",
+                    "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
+                    "attributes": [],
+                })
                 continue
             
             # Check if disk is marked as sleeping
@@ -449,6 +555,10 @@ class MonitorService(threading.Thread):
 
                     if attributes:
                         logging.info(f"DEBUG: 硬盘 {disk.index} 数据解析成功")
+                        _clear_probe_backoff(self, serial)
+                        # 同一盘位换盘：作废旧盘残留的健康数据（检测时间/UI 行按盘位记，
+                        # 不清理会"沿用上一块盘的信息"）
+                        self._note_bay_identity(serial, disk, disk_info.get("serial", ""))
                         current_serial = disk_info["serial"]
                         history_entry = self.history_manager.get_disk_history(current_serial)
                         
@@ -527,8 +637,11 @@ class MonitorService(threading.Thread):
                                 f"硬盘 {disk.index} SMART 无响应且 TUR 无响应 → 判定为休眠/停转状态"
                             )
                             disk_info["status"] = "Sleeping"
+                            _clear_probe_backoff(self, serial)
                         else:
                             disk_info["status"] = "Read Failed"
+                            # 连续失败才退避：偶发一次失败（起转慢/链路抖动）照常下轮重试
+                            _set_probe_backoff(self, serial, "读取失败", current_time)
             except Exception as e:
                 logging.error(f"检测硬盘 {disk.index} 时发生异常: {e}", exc_info=True)
                 disk_info["status"] = "Error"
@@ -670,6 +783,37 @@ class MonitorService(threading.Thread):
         except Exception as exc:
             logging.debug("查询媒体类型失败（磁盘 %s）: %s", index, exc)
         return None
+
+    def _note_bay_identity(self, bay_serial, disk, real_serial):
+        """同一盘位插入**另一块盘**时，作废旧盘残留的缓存。
+
+        身份口径：
+        - SMART 历史、健康摘要、告警去重都按**真实 ATA 序列号**存 → 不同盘不会串用；
+        - 但检测时间(`disk_last_check_times`)、UI 行、休眠/弹出名单按**盘位（桥接序列号）**
+          记 → 同一盘位换盘后，新盘会继承旧盘的到期时间，界面也会继续显示旧盘的
+          温度/健康，直到新盘第一次读取成功。这里读到真实序列号后立即识别并清理。
+        """
+        if not real_serial or not bay_serial or real_serial == bay_serial:
+            return
+        bay_serials = _bay_identity_state(self)
+        previous = bay_serials.get(bay_serial)
+        bay_serials[bay_serial] = real_serial
+        if not previous or previous == real_serial:
+            return
+        logging.warning(
+            "[Bay] 检测到同一盘位换盘: index=%s 桥接序列号=%s 旧盘=%s → 新盘=%s（旧盘数据已作废）",
+            getattr(disk, "index", "?"), bay_serial, previous, real_serial)
+        self.disk_health_status.pop(previous, None)
+        notice_state = getattr(self, "_health_notice_state", None)
+        if notice_state:
+            notice_state.pop(previous, None)
+        # 旧盘的 UI 行立刻作废（否则新盘第一次读取前会沿用旧盘的温度/健康）
+        stale = [row for row in (getattr(self, "last_ui_data", None) or [])
+                 if row.get("serial") == previous]
+        if stale:
+            self.last_ui_data = [row for row in self.last_ui_data
+                                 if row.get("serial") != previous]
+            logging.info("[Bay] 已移除旧盘 %s 的 %d 条 UI 缓存行", previous, len(stale))
 
     def _heal_serial_exclusion(self, real_serial, disk):
         """读到了真实序列号 → 这块盘现在就在位 → 解除它的"已弹出/休眠"屏蔽。
@@ -956,6 +1100,15 @@ class MonitorService(threading.Thread):
             changed = sorted(self._pending_bay_changes)
             self._pending_bay_changes.clear()
             healed = self._heal_reappeared_devices(after)
+            # 设备有变化 → 清掉相关盘位的失败退避，让"重新插入/换盘"能立刻重试
+            # （否则无响应盘位的 5 分钟退避会让刚插好的盘也等着）
+            touched = {getattr(d, "serial_number", None) for d in added}
+            for disk in after:
+                if getattr(disk, "index", None) in set(changed):
+                    touched.add(getattr(disk, "serial_number", None))
+            for serial in touched:
+                if serial and _probe_state(self).pop(serial, None):
+                    logging.info("设备变化：解除盘位 %s 的失败退避", serial)
             # 解除屏蔽之后再过滤：刚"重新插入后恢复"的盘这一轮就要出现在列表里
             disks = self._filter_excluded_disks(self.cached_disks)
 

@@ -516,7 +516,7 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.93"
+        self.version = "1.3.94"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
@@ -1549,8 +1549,8 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setEnabled(False)
         def worker():
             try:
-                self.monitor_service.check_all_smart(force=True)
-                self._refresh_done_signal.emit({'ok': True})
+                outcome = self.monitor_service.check_all_smart(force=True) or {}
+                self._refresh_done_signal.emit({'ok': True, 'outcome': outcome})
             except Exception as exc:
                 logging.exception('白名单设备刷新失败')
                 self._refresh_done_signal.emit({'ok': False, 'error': str(exc)})
@@ -1561,7 +1561,18 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setText("刷新硬盘状态")
         self.refresh_btn.setEnabled(True)
         if result.get('ok'):
-            self.status_label.setText('已刷新管理硬盘的状态')
+            outcome = result.get('outcome') or {}
+            if outcome.get('busy'):
+                # 后台扫描超过等待上限（通常是有盘位无响应/未就绪，单轮很慢）
+                self.status_label.setText('后台正在检测，本次刷新未执行')
+                QMessageBox.information(
+                    self, '刷新未执行',
+                    "后台正在检测其它硬盘（通常是有盘位无响应/未就绪，单轮会慢一些）。\n"
+                    "本次刷新已跳过，请稍后重试。\n\n"
+                    "提示：侧栏里显示「无介质/未就绪」或「读取失败（N 分后重试）」的盘位"
+                    "正在自动退避重试，不会卡住界面。")
+            else:
+                self.status_label.setText('已刷新管理硬盘的状态')
         else:
             QMessageBox.warning(self, '刷新失败', result.get('error', '未知错误'))
 
