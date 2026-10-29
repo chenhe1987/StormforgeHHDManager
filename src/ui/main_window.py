@@ -485,8 +485,8 @@ def unmanaged_external_disks(data, whitelist):
     whitelist = set(whitelist or ())
     result = []
     for disk in data or []:
-        if not disk.get("is_removable"):
-            continue
+        if not disk.get("is_removable") or disk.get("slot_missing"):
+            continue          # 未在位槽位不算"未纳入管理的外置盘"
         managed_id = disk.get("managed_id") or ""
         if not managed_id or managed_id in whitelist:
             continue
@@ -516,7 +516,7 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.94"
+        self.version = "1.3.95"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
@@ -620,6 +620,38 @@ class MainWindow(QMainWindow):
         )
         self.sidebar_layout.addWidget(self.disk_list_hint)
 
+        # 全局「重新识别盘位」：放在列表正上方（以前藏在底部设置区，用户找不到）。
+        # 作用：安全弹出会卸载该盘位的 USB 桥节点，把盘插回同一盘位后 Windows 不会
+        # 自动重建，也不发设备事件；点此让 Windows 重新枚举盘位。
+        self.reactivate_btn = QPushButton("⟳  重新识别盘位（找不到刚插回的盘就点这里）")
+        self.reactivate_btn.setToolTip(
+            "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
+            "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
+            "只做设备重枚举，不读取磁盘数据，不会唤醒正在休眠的盘。\n"
+            "也可以在右侧选中某个槽位后点「重新识别此盘位」。")
+        self.reactivate_btn.setObjectName("ReactivateButton")
+        self.reactivate_btn.setFixedHeight(40)
+        self.reactivate_btn.setStyleSheet("""
+            QPushButton#ReactivateButton {
+                background-color: #ffb300;
+                color: #1a1a1a;
+                border: none;
+                border-radius: 4px;
+                font-weight: bold;
+                font-size: 13px;
+                text-align: center;
+                padding: 4px 8px;
+            }
+            QPushButton#ReactivateButton:hover { background-color: #ffc233; }
+            QPushButton#ReactivateButton:disabled { background-color: #6b5a1e; color: #999999; }
+        """)
+        self.reactivate_btn.clicked.connect(lambda *_: self.on_reactivate_clicked())
+        reactivate_wrap = QWidget()
+        reactivate_wrap_layout = QVBoxLayout(reactivate_wrap)
+        reactivate_wrap_layout.setContentsMargins(12, 0, 12, 10)
+        reactivate_wrap_layout.addWidget(self.reactivate_btn)
+        self.sidebar_layout.addWidget(reactivate_wrap)
+
         self.sidebar = QListWidget()
         self.sidebar.setFrameShape(QFrame.NoFrame) # Remove border as container has it
         self.sidebar.setSpacing(3)
@@ -660,33 +692,13 @@ class MainWindow(QMainWindow):
         self.refresh_btn.clicked.connect(self.on_refresh_clicked)
         self.settings_layout.addWidget(self.refresh_btn)
         self.refresh_warning = QLabel(
-            "如设备未出现，点下方「重新识别盘位」让 Windows 重新挂载被弹出的盘位；"
+            "如设备未出现，点上方琥珀色「重新识别盘位」按钮，让 Windows 重新挂载被弹出的盘位；"
             "仍无效时再重启对应硬盘柜。")
         self.refresh_warning.setWordWrap(True)
         self.refresh_warning.setStyleSheet("color: #8f9bac; font-size: 12px;")
         self.settings_layout.addWidget(self.refresh_warning)
 
-        # 1.5 重新识别盘位（安全弹出后把盘插回同一盘位，Windows 不会自动重建该盘位节点）
-        self.reactivate_btn = QPushButton("重新识别盘位")
-        self.reactivate_btn.setToolTip(
-            "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
-            "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
-            "只做设备重枚举，不读取磁盘数据，不会唤醒正在休眠的盘。")
-        self.reactivate_btn.setObjectName("ReactivateButton")
-        self.reactivate_btn.setFixedHeight(36)
-        self.reactivate_btn.setStyleSheet("""
-            QPushButton#ReactivateButton {
-                background-color: #ffb300;
-                color: #1a1a1a;
-                border: none;
-                border-radius: 4px;
-                font-weight: bold;
-                font-size: 13px;
-            }
-            QPushButton#ReactivateButton:hover { background-color: #ffc233; }
-            QPushButton#ReactivateButton:disabled { background-color: #6b5a1e; color: #999999; }
-        """)
-        self.reactivate_btn.clicked.connect(self.on_reactivate_clicked)
+        # 说明：「重新识别盘位」按钮已移到列表上方（列表区），这里不再重复放置。
         self.settings_layout.addWidget(self.reactivate_btn)
 
 
@@ -887,6 +899,27 @@ class MainWindow(QMainWindow):
         self.eject_button.clicked.connect(self.on_eject_clicked)
         self.eject_button.setEnabled(False) # Default disabled
         self.actions_layout.addWidget(self.eject_button)
+
+        self.actions_layout.addSpacing(10)
+
+        # 按槽位操作：选中某个槽位（含"已弹出/未识别"的槽位行）后，可单独重新识别它
+        self.reactivate_slot_btn = QPushButton("重新识别此盘位")
+        self.reactivate_slot_btn.setObjectName("ReactivateSlotButton")
+        self.reactivate_slot_btn.setFixedWidth(180)
+        self.reactivate_slot_btn.setToolTip(
+            "只让 Windows 重新枚举**当前选中的这个盘位**（恢复被安全弹出卸载的槽位）。\n"
+            "不读取磁盘数据、不唤醒休眠盘。")
+        self.reactivate_slot_btn.setStyleSheet("""
+            QPushButton#ReactivateSlotButton {
+                background-color: #ffb300; color: #1a1a1a; border: none;
+                border-radius: 4px; font-weight: bold; font-size: 13px;
+            }
+            QPushButton#ReactivateSlotButton:hover { background-color: #ffc233; }
+            QPushButton#ReactivateSlotButton:disabled { background-color: #3a3a3a; color: #777777; }
+        """)
+        self.reactivate_slot_btn.setEnabled(False)
+        self.reactivate_slot_btn.clicked.connect(self.on_reactivate_slot_clicked)
+        self.actions_layout.addWidget(self.reactivate_slot_btn)
         self.actions_layout.addStretch()
         self.detail_layout.addLayout(self.actions_layout)
 
@@ -1314,7 +1347,8 @@ class MainWindow(QMainWindow):
             return
         try:
             unmanaged = unmanaged_external_disks(
-                data, self.config_manager.get_managed_disk_whitelist())
+                [row for row in data if not row.get("slot_missing")],
+                self.config_manager.get_managed_disk_whitelist())
         except Exception as exc:
             logging.warning(f"统计未纳入管理的外置盘失败: {exc}")
             return
@@ -1364,9 +1398,23 @@ class MainWindow(QMainWindow):
         except Exception as e:
             logging.warning(f"刷新关机服务共享清单失败: {e}")
         
+        # 0. 按槽位显示（v1.3.95）：把"已知但当前不在位"的槽位补成占位行，
+        #    这样被安全弹出卸载的槽位仍然有行、可以选中并点「重新识别此盘位」。
+        try:
+            placeholders = self.monitor_service.get_slot_placeholders(data)
+            if placeholders:
+                data = list(data) + placeholders
+                logging.info("界面补充 %d 个未在位槽位: %s", len(placeholders),
+                             [p["slot_id"] for p in placeholders])
+        except Exception as exc:
+            logging.warning("补充槽位占位行失败: %s", exc)
+
         # 1. 排序：外置硬盘在前，内置硬盘在后。同一类别按物理索引排序。
         # sorted() 是稳定的，所以我们可以先按索引排，再按是否可移动排（取反，True=0, False=1）
-        data.sort(key=lambda x: (not x.get("is_removable", False), x.get("index", 0)))
+        data.sort(key=lambda x: (
+            not x.get("is_removable", False),
+            x.get("sort_index", x.get("index") if x.get("index") is not None else 9000),
+        ))
         
         self.disk_data = data
         self._update_unmanaged_hint(data)
@@ -1382,9 +1430,14 @@ class MainWindow(QMainWindow):
             model = disk.get("model", "Unknown")
             status = disk.get("status", "Unknown")
             is_removable = disk.get("is_removable", False)
-            
+            slot_missing = bool(disk.get("slot_missing"))
+
             # 侧栏用两行大字显示，避免型号和状态挤在同一行。
-            display_name = f"{model[:30]}..." if len(model) > 30 else model
+            if slot_missing:
+                # 按槽位显示：槽位被安全弹出卸载/当前未插盘，仍然占一行
+                display_name = f"槽位 · 上次 {model[:18]}" if model else "槽位"
+            else:
+                display_name = f"{model[:30]}..." if len(model) > 30 else model
             
             managed_id = disk.get("managed_id") or ""
             from src.core.disk_whitelist import is_external_disk
@@ -1392,8 +1445,10 @@ class MainWindow(QMainWindow):
             item.setData(Qt.UserRole, disk)
             item.setSizeHint(QSize(310, 78))
             
-            # 设置基本颜色（根据健康状态）
-            if status == "Healthy":
+            # 设置基本颜色（根据健康状态）；未在位槽位用琥珀色提示"要手动恢复"
+            if slot_missing:
+                base_color = QColor("#ffb300")
+            elif status == "Healthy":
                 base_color = QColor("#76b900") # Green
             elif status == "Warning":
                 base_color = QColor("orange")
@@ -1402,7 +1457,15 @@ class MainWindow(QMainWindow):
             else:
                 base_color = QColor("#ffffff")
                 
-            item.setToolTip(f"{'外置/移动设备' if is_removable else '内置硬盘'} - {model}")
+            if slot_missing:
+                ata = disk.get("slot_ata_serial") or ""
+                item.setToolTip(
+                    "该槽位当前未被系统识别（可能是上次安全弹出后卸载了盘位节点，或未插盘）。\n"
+                    f"槽位身份: {disk.get('slot_id', '')}\n"
+                    f"上次硬盘: {model}" + (f"（{ata}）" if ata else "") + "\n"
+                    "选中本行后，点右侧「重新识别此盘位」即可恢复。")
+            else:
+                item.setToolTip(f"{'外置/移动设备' if is_removable else '内置硬盘'} - {model}")
                 
             self.sidebar.addItem(item)
 
@@ -1576,38 +1639,85 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, '刷新失败', result.get('error', '未知错误'))
 
-    @Slot()
-    def on_reactivate_clicked(self):
-        """让 Windows 重新枚举被安全弹出卸载的盘位（v1.3.93）。
+    def on_reactivate_clicked(self, slot_id=None, slot_row=None):
+        """让 Windows 重新枚举被安全弹出卸载的盘位。
 
         背景：安全弹出会卸载盘位的 USB 桥节点；把盘插回**同一盘位**后系统不会
         自动重建它（连 WM_DEVICECHANGE 都不会发），表现为"插了盘却认不到"。
         这里在后台线程做 PnP 重枚举，完成后重扫并提示恢复了哪几个盘位。
+
+        slot_id / slot_row 不为空时表示"只针对某个槽位"（按槽位显示的入口）。
         """
         if self._eject_active is not None:
             QMessageBox.warning(self, "操作进行中", "弹出事务尚未结束，请稍后再试。")
             return
         self.reactivate_btn.setText("正在重新识别盘位...")
         self.reactivate_btn.setEnabled(False)
-        self.status_label.setText("正在让 Windows 重新枚举硬盘柜盘位（可能需要几秒）...")
-        logging.info("[Reactivate] 用户点击「重新识别盘位」")
+        self.reactivate_slot_btn.setEnabled(False)
+        target = f"槽位 {slot_id}" if slot_id else "全部盘位"
+        self.status_label.setText(f"正在让 Windows 重新枚举{target}（可能需要几秒）...")
+        logging.info("[Reactivate] 用户点击重新识别: slot=%s", slot_id or "全部")
 
         def worker():
             try:
                 from src.core.bay_reactivation import reactivate_bays
-                self._reactivate_done_signal.emit(reactivate_bays(self.monitor_service))
+                extra = []
+                if slot_row and slot_row.get("pnp_id"):
+                    extra.append(slot_row["pnp_id"])
+                result = reactivate_bays(self.monitor_service,
+                                         extra_ids=extra, slot_id=slot_id)
+                result["requested_slot"] = slot_id
+                self._reactivate_done_signal.emit(result)
             except Exception as exc:
                 logging.exception("[Reactivate] 重新识别盘位失败")
-                self._reactivate_done_signal.emit({"ok": False, "error": str(exc)})
+                self._reactivate_done_signal.emit({"ok": False, "error": str(exc),
+                                                   "requested_slot": slot_id})
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @Slot()
+    def on_reactivate_slot_clicked(self):
+        """按槽位恢复：只针对当前选中的槽位执行重新识别。"""
+        item = self.sidebar.currentItem()
+        if not item:
+            QMessageBox.information(self, "请选择槽位", "请先在左侧选中要恢复的槽位行。")
+            return
+        disk = item.data(Qt.UserRole) or {}
+        slot_id = disk.get("slot_id") or disk.get("managed_id")
+        if not slot_id:
+            QMessageBox.information(self, "无法识别槽位", "该行没有可用的槽位身份。")
+            return
+        self.on_reactivate_clicked(slot_id=slot_id, slot_row=disk)
+
     def _on_reactivate_done(self, result):
-        self.reactivate_btn.setText("重新识别盘位")
+        self.reactivate_btn.setText("⟳  重新识别盘位（找不到刚插回的盘就点这里）")
         self.reactivate_btn.setEnabled(True)
+        # 按当前选中行重新计算按钮可用状态（占位槽位/内置盘不同）
+        current = self.sidebar.currentItem()
+        if current:
+            self.on_disk_selected(current)
         if not result.get("ok"):
             self.status_label.setText("重新识别盘位失败")
             QMessageBox.warning(self, "重新识别盘位失败", result.get("error") or "未知错误")
+            return
+
+        requested_slot = result.get("requested_slot")
+        if requested_slot:
+            if result.get("slot_present"):
+                self.status_label.setText("槽位已恢复，正在读取硬盘信息…")
+                self.show_notification("槽位已恢复", "该槽位已被系统重新识别，正在读取硬盘信息。")
+                QMessageBox.information(
+                    self, "槽位已恢复",
+                    "该槽位已被系统重新识别。\n如果刚插回的是新硬盘，请按需勾选“纳入管理”；"
+                    "健康信息会在几秒内读取出来。")
+            else:
+                self.status_label.setText("该槽位仍未被识别")
+                QMessageBox.warning(
+                    self, "该槽位仍未被识别",
+                    "Windows 仍未重新枚举到这个槽位。请依次检查：\n"
+                    "1. 硬盘是否插到底，槽位指示灯是否亮；\n"
+                    "2. 硬盘柜电源与 USB 线是否正常（其它槽位还能看到吗）；\n"
+                    "3. 再点一次本按钮；仍然无效时重启硬盘柜电源。")
             return
 
         added = result.get("added") or []
@@ -1920,6 +2030,7 @@ class MainWindow(QMainWindow):
         if not item:
             self.spin_down_button.setEnabled(False)
             self.eject_button.setEnabled(False)
+            self.reactivate_slot_btn.setEnabled(False)
             self.current_disk_managed = False
             return
         
@@ -1927,6 +2038,46 @@ class MainWindow(QMainWindow):
         from src.core.disk_whitelist import is_external_disk
         is_managed = (is_external_disk(disk) and
                       disk.get("managed_id") in self.config_manager.get_managed_disk_whitelist())
+
+        # 按槽位操作：外置槽位（含"已弹出/未识别"的槽位行）都可以单独重新识别
+        self.reactivate_slot_btn.setEnabled(bool(is_external_disk(disk)))
+        self.reactivate_slot_btn.setToolTip(
+            ("重新枚举当前选中的槽位，让 Windows 重新挂载它（恢复被安全弹出卸载的盘位）"
+             if disk.get("slot_missing") else
+             "重新枚举当前选中的槽位（一般用于刚插回硬盘但系统没识别的情况）"))
+
+        if disk.get("slot_missing"):
+            # 槽位行：不读 SMART、不能弹出/休眠，只提供"重新识别此盘位"
+            self.title_label.setText(
+                f"槽位（未识别） · 上次 {disk.get('model') or '未知硬盘'}")
+            self.spin_down_button.setText("深度休眠")
+            self.spin_down_button.setEnabled(False)
+            self.eject_button.setEnabled(False)
+            self.eject_button.setToolTip("该槽位当前未识别到硬盘")
+            self.current_disk_index = None
+            self.current_disk_serial = disk.get("serial") or ""
+            self.current_disk_model = disk.get("model") or ""
+            self.current_disk_managed = is_managed
+            self.interval_slider.setEnabled(False)
+            self.sleep_timer_slider.setEnabled(False)
+            details = [
+                ("槽位身份", disk.get("slot_id") or ""),
+                ("上次硬盘", disk.get("model") or "未知"),
+                ("上次真实序列号", disk.get("slot_ata_serial") or "未知"),
+                ("当前状态", disk.get("status") or "槽位未识别"),
+            ]
+            self.summary_table.setRowCount(len(details))
+            for row, (key, value) in enumerate(details):
+                self.summary_table.setItem(row, 0, QTableWidgetItem(str(key)))
+                self.summary_table.setItem(row, 1, QTableWidgetItem(str(value)))
+            self.advice_text.setText(
+                "这个槽位当前没有被系统识别（通常是上次「安全弹出」卸载了盘位节点，"
+                "或者槽位里没有插盘）。\n\n"
+                "请点击右上方的「重新识别此盘位」让 Windows 重新枚举它；"
+                "如果仍不出现，请确认：① 盘已插到底、槽位指示灯亮；"
+                "② 硬盘柜电源与 USB 线正常；③ 再点一次，或重启硬盘柜电源。")
+            return
+
         self.title_label.setText(disk.get("model", "未知型号"))
         
         status = disk.get("status", "")

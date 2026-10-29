@@ -19,6 +19,14 @@ def _probe_state(monitor):
     return backoff
 
 
+def _slot_state(monitor):
+    """已知槽位表（模块级：兼容 SimpleNamespace 构造 monitor 的 unbound 调用）。"""
+    slots = getattr(monitor, "_slots", None)
+    if slots is None:
+        slots = {}
+        monitor._slots = slots
+    return slots
+
 def _bay_identity_state(monitor):
     """盘位真实序列号记忆表（模块级，理由同上）。"""
     bay_serials = getattr(monitor, "_bay_real_serials", None)
@@ -130,6 +138,11 @@ class MonitorService(threading.Thread):
         # 桥接柜的序列号是按盘位固定的（换盘不变），只能靠型号变化判断。
         self._device_fingerprints = {}
         self._pending_bay_changes = set()
+        # 已知槽位清单 {slot_id(盘位身份): record}（v1.3.95：界面按槽位显示）。
+        # 槽位被安全弹出卸载、或暂时没插盘时，界面仍能看到它并点「重新识别此盘位」。
+        self._slots = {}
+        self._last_slot_persist = 0
+        self._load_slots()
 
     @staticmethod
     def _started_soon_after_boot(tolerance_seconds=600):
@@ -259,6 +272,8 @@ class MonitorService(threading.Thread):
             self.last_inventory_scan_time = now
             logging.info(f"更新物理磁盘缓存: {len(self.cached_disks)} 个设备")
             self._sync_device_fingerprints()
+            # 槽位清单：学习在位槽位 + 按白名单补种被卸载的槽位（界面按槽位显示）
+            self._learn_slots(self.cached_disks)
         else:
             logging.info(f"复用物理磁盘缓存: {len(self.cached_disks)} 个设备")
 
@@ -784,6 +799,181 @@ class MonitorService(threading.Thread):
             logging.debug("查询媒体类型失败（磁盘 %s）: %s", index, exc)
         return None
 
+    # ------------------------------------------------ 槽位清单（v1.3.95）
+    @staticmethod
+    def _enclosure_of(pnp_id):
+        """从盘/桥的 PnP 实例 ID 提取"柜子"标识（VEN_/PROD_ 部分）。"""
+        parts = (pnp_id or "").upper().split("\\")
+        return parts[1] if len(parts) >= 2 else (pnp_id or "").upper()
+
+    def _persist_slots(self, force=False):
+        """把槽位清单写入配置（节流：正常最多每 30 秒写一次）。"""
+        now = time.time()
+        if not force and now - getattr(self, "_last_slot_persist", 0) < 30:
+            return
+        self._last_slot_persist = now
+        try:
+            self.config_manager.set_slot_inventory(list(_slot_state(self).values()))
+        except Exception as exc:
+            logging.warning("保存槽位清单失败: %s", exc)
+
+    def _load_slots(self):
+        """加载持久化槽位清单（老用户首次升级时为空，靠 _learn_slots 补种）。"""
+        try:
+            entries = self.config_manager.get_slot_inventory()
+        except Exception as exc:
+            logging.warning("读取槽位清单失败: %s", exc)
+            entries = []
+        self._slots = {entry["slot_id"]: dict(entry) for entry in entries}
+        if self._slots:
+            logging.info("已加载 %d 个已知槽位", len(self._slots))
+        # 弹出记录里带槽位身份（v1.3.95+）：即使槽位清单丢了（换机/清配置）也能补回显示
+        seeded = 0
+        try:
+            slots = self._slots
+            for target in self.config_manager.get_reactivation_targets():
+                slot_id = (target.get("slot_id") or "").strip()
+                if not slot_id or slot_id in slots or "|" not in slot_id:
+                    continue
+                pnp = slot_id.split("|", 1)[0]
+                slots[slot_id] = {
+                    "slot_id": slot_id, "pnp_id": pnp,
+                    "serial": slot_id.split("|", 1)[1],
+                    "enclosure": self._enclosure_of(pnp),
+                    "model": target.get("model") or "",
+                    "ata_serial": target.get("serial") or "",
+                    "last_seen": 0, "state": "ejected",
+                }
+                seeded += 1
+        except Exception as exc:
+            logging.warning("按弹出记录补种槽位失败: %s", exc)
+        if seeded:
+            logging.info("按弹出记录补种 %d 个槽位", seeded)
+            self._persist_slots(force=True)
+
+    def _learn_slots(self, disks):
+        """用最近一次枚举学习/刷新槽位清单，并按白名单补种"缺失的槽位"。
+
+        关键：老版本结束时可能已把某槽位弹出卸载，升级后它根本不在枚举里——
+        只按枚举学槽位的话，用户再也看不到那个槽位。所以再用"同柜子 + 白名单"
+        把缺失的槽位补回来，界面才能给它「重新识别此盘位」入口。
+        """
+        enclosures = set()
+        present_ids = set()
+        slots = _slot_state(self)
+        for disk in disks or []:
+            if not getattr(disk, "is_removable", False):
+                continue
+            sid = disk_id(disk)
+            if not sid:
+                continue
+            present_ids.add(sid)
+            enclosure = self._enclosure_of(getattr(disk, "pnp_id", ""))
+            enclosures.add(enclosure)
+            previous = slots.get(sid, {})
+            model = (getattr(disk, "model", "") or "").strip() or previous.get("model", "")
+            slots[sid] = {
+                "slot_id": sid,
+                "pnp_id": getattr(disk, "pnp_id", "") or "",
+                "serial": getattr(disk, "serial_number", "") or "",
+                "enclosure": enclosure,
+                "model": model,
+                "ata_serial": _bay_identity_state(self).get(
+                    getattr(disk, "serial_number", ""), previous.get("ata_serial", "")),
+                "last_seen": int(time.time()),
+                "state": "present",
+            }
+        try:
+            whitelist = self.config_manager.get_managed_disk_whitelist()
+        except Exception:
+            whitelist = set()
+        for managed in whitelist:
+            if managed in slots or "|" not in managed:
+                continue
+            pnp = managed.split("|", 1)[0]
+            if self._enclosure_of(pnp) not in enclosures:
+                continue          # 柜子不在位时不凭空造槽位
+            slots[managed] = {
+                "slot_id": managed, "pnp_id": pnp, "serial": managed.split("|", 1)[1],
+                "enclosure": self._enclosure_of(pnp), "model": "",
+                "ata_serial": "", "last_seen": 0, "state": "unknown",
+            }
+            logging.info("[Slot] 按白名单补种缺失槽位: %s", managed)
+        # 用弹出记录补充"上次是什么盘"：升级后槽位行不至于只显示"未知硬盘"
+        try:
+            for target in self.config_manager.get_reactivation_targets():
+                slot_id = (target.get("slot_id") or "").strip()
+                slot = slots.get(slot_id) if slot_id else None
+                if not slot or slot_id in present_ids:
+                    continue
+                if not slot.get("model") and target.get("model"):
+                    slot["model"] = target["model"]
+                if not slot.get("ata_serial") and target.get("serial"):
+                    slot["ata_serial"] = target["serial"]
+                slot["state"] = "ejected"
+        except Exception as exc:
+            logging.warning("补充槽位上次硬盘信息失败: %s", exc)
+        self._persist_slots()
+        return present_ids
+
+    def is_slot_present(self, slot_id):
+        if not slot_id:
+            return False
+        return any(disk_id(d) == slot_id for d in (self.cached_disks or []))
+
+    def mark_slot_ejected(self, disk_index):
+        """把某盘位标记为"已安全弹出/槽位已卸载"，界面据此显示可恢复的槽位行。"""
+        try:
+            for disk in self.cached_disks or []:
+                if getattr(disk, "index", None) != disk_index:
+                    continue
+                slot = _slot_state(self).get(disk_id(disk))
+                if slot:
+                    slot["state"] = "ejected"
+                    slot["ejected_at"] = int(time.time())
+                    self._persist_slots(force=True)
+                    logging.info("[Slot] 槽位已标记为已弹出: %s", disk_id(disk))
+                return
+        except Exception as exc:
+            logging.warning("标记槽位已弹出失败: %s", exc)
+
+    def get_slot_placeholders(self, present_rows=None):
+        """返回"已知但当前不在位"的槽位行，供界面按槽位显示。
+
+        只显示：① 同柜子还有其它盘位在位（说明柜子接着，这个槽位被卸载/空置）；
+        ② 刚被本程序安全弹出过的槽位（state=ejected）。
+        整柜不在位时不显示占位行，避免界面出现一堆"幽灵槽位"。
+        """
+        cache_ids = {disk_id(d) for d in (self.cached_disks or [])}
+        present_ids = set(cache_ids)
+        for row in present_rows or []:
+            if row.get("managed_id"):
+                present_ids.add(row["managed_id"])
+        enclosures_present = {
+            self._enclosure_of(getattr(d, "pnp_id", ""))
+            for d in (self.cached_disks or []) if getattr(d, "is_removable", False)
+        }
+        placeholders = []
+        for sid, slot in _slot_state(self).items():
+            if sid in present_ids:
+                continue
+            if slot.get("enclosure") not in enclosures_present and slot.get("state") != "ejected":
+                continue
+            ejected = slot.get("state") == "ejected"
+            placeholders.append({
+                "slot": True, "slot_missing": True, "slot_id": sid,
+                "index": None, "sort_index": 9000 + len(placeholders),
+                "model": slot.get("model") or "未知硬盘",
+                "serial": slot.get("serial") or "",
+                "pnp_id": slot.get("pnp_id") or "",
+                "managed_id": sid, "is_removable": True, "interface": "USB",
+                "status": ("已安全弹出，槽位待恢复" if ejected else "槽位未识别（可重新识别）"),
+                "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
+                "attributes": [], "slot_ata_serial": slot.get("ata_serial") or "",
+                "slot_last_seen": slot.get("last_seen") or 0,
+            })
+        return placeholders
+
     def _note_bay_identity(self, bay_serial, disk, real_serial):
         """同一盘位插入**另一块盘**时，作废旧盘残留的缓存。
 
@@ -798,6 +988,13 @@ class MonitorService(threading.Thread):
         bay_serials = _bay_identity_state(self)
         previous = bay_serials.get(bay_serial)
         bay_serials[bay_serial] = real_serial
+        # 槽位行（未在位时）用它显示"上次是哪块盘"，便于用户确认恢复的是哪个槽位
+        slot = _slot_state(self).get(disk_id(disk))
+        if slot is not None:
+            slot["ata_serial"] = real_serial
+            slot["model"] = ((getattr(disk, "model", "") or "").strip()
+                             or slot.get("model", ""))
+            self._persist_slots(force=True)
         if not previous or previous == real_serial:
             return
         logging.warning(
@@ -873,6 +1070,9 @@ class MonitorService(threading.Thread):
     def mark_disk_ejected(self, serial, disk_index=None):
         targets = self._serials_for(serial, disk_index)
         logging.info(f"将硬盘标记为已弹出: {serial} (index={disk_index})")
+        # 界面按槽位显示：把这个槽位标记为"已安全弹出/待恢复"（在剔除缓存之前）
+        if disk_index is not None:
+            self.mark_slot_ejected(disk_index)
 
         # 休眠屏蔽要按两种序列号一起清除（桥接序列号可能挂在休眠名单里）
         for s in targets:
@@ -945,16 +1145,17 @@ class MonitorService(threading.Thread):
             logging.warning("读取盘位恢复记录失败: %s", exc)
             return []
 
-    def remember_reactivation_target(self, instance_id, model="", serial=""):
+    def remember_reactivation_target(self, instance_id, model="", serial="", slot_id=""):
         """记录本次弹出卸载掉的盘位桥节点。
 
         弹出会卸载盘位的 USB 桥节点；把盘插回同一盘位时 Windows 不会自动重建，
         必须由「重新识别盘位」按这个节点/其父集线器重新枚举。
+        slot_id（槽位身份）会一并记录，供"按槽位显示"在重启后仍能显示该槽位。
         """
         if not instance_id:
             return
         try:
-            self.config_manager.add_reactivation_target(instance_id, model, serial)
+            self.config_manager.add_reactivation_target(instance_id, model, serial, slot_id)
             logging.info("[Reactivate] 已记录待恢复的盘位节点: %s (%s)", instance_id, model)
         except Exception as exc:
             logging.warning("记录盘位恢复目标失败: %s", exc)

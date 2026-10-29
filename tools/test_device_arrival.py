@@ -45,6 +45,21 @@ class FakeConfig:
         self._sleeping = list(sleeping)
         self.interval = interval
         self.saved = 0
+        self._slots = []
+        self._reactivation = []
+
+    def get_slot_inventory(self):
+        return list(self._slots)
+
+    def set_slot_inventory(self, entries):
+        self._slots = list(entries or [])
+
+    def get_reactivation_targets(self):
+        return list(self._reactivation)
+
+    def add_reactivation_target(self, instance_id, model="", serial=""):
+        self._reactivation.insert(0, {"instance_id": instance_id,
+                                      "model": model, "serial": serial})
 
     def get_managed_disk_whitelist(self):
         return set(self._whitelist)

@@ -56,7 +56,9 @@ class ConfigManager:
             # 被安全弹出后"卸载掉的盘位桥节点"记录，供「重新识别盘位」精确恢复
             # （弹出时 CM_Request_Device_EjectW 会卸载盘位的 USB 桥节点，
             #  之后把盘插回同一盘位，Windows 不会自动重建它）
-            "reactivation_targets": []
+            "reactivation_targets": [],
+            # 已知槽位清单（按槽位显示界面：槽位被卸载/空置时也要能看到并恢复）
+            "slot_inventory": []
         }
         if not os.path.exists(self.filename):
             return default_config
@@ -161,11 +163,13 @@ class ConfigManager:
         entries = self.config.get("reactivation_targets", []) or []
         return [e for e in entries if isinstance(e, dict) and e.get("instance_id")]
 
-    def add_reactivation_target(self, instance_id, model="", serial=""):
+    def add_reactivation_target(self, instance_id, model="", serial="", slot_id=""):
         """记录一个被弹出的盘位桥节点，供「重新识别盘位」精确重枚举。
 
         弹出会卸载盘位的 USB 桥节点，之后即使把盘插回同一盘位，Windows 也不会
         自动重建它——需要按这个节点或其父集线器重新枚举。
+        slot_id 用来把记录关联回"槽位清单"，这样升级/重启后界面上仍能显示
+        该槽位上次是什么盘。
         """
         if not instance_id:
             return
@@ -175,6 +179,7 @@ class ConfigManager:
             "instance_id": instance_id,
             "model": model or "",
             "serial": serial or "",
+            "slot_id": slot_id or "",
             "time": int(time.time()),
         })
         self.config["reactivation_targets"] = entries[:32]
@@ -182,6 +187,24 @@ class ConfigManager:
 
     def clear_reactivation_targets(self):
         self.config["reactivation_targets"] = []
+        self.save_config()
+
+    # ---------------------------------------------- 槽位清单（v1.3.95）
+    def get_slot_inventory(self):
+        """已知的硬盘柜槽位清单（按盘位而不是按硬盘组织界面）。
+
+        盘位身份 = pnp_id|桥接序列号（同一盘位换盘不变）。槽位被安全弹出卸载、
+        或暂时没插盘时，界面仍要显示这一槽位并提供「重新识别此盘位」入口。
+        """
+        entries = self.config.get("slot_inventory", []) or []
+        return [e for e in entries if isinstance(e, dict) and e.get("slot_id")]
+
+    def set_slot_inventory(self, entries):
+        cleaned = []
+        for entry in entries or []:
+            if isinstance(entry, dict) and entry.get("slot_id"):
+                cleaned.append(entry)
+        self.config["slot_inventory"] = cleaned[:64]
         self.save_config()
 
     def set_disk_managed(self, disk_id, managed):

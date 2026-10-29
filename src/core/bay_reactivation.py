@@ -56,9 +56,10 @@ def _wait_for_new_disks(before_keys, timeout, sleep, enumerate_disks):
         sleep(POLL_INTERVAL_SECONDS)
 
 
-def _target_ids(monitor, external_disks):
-    """收集用于定位集线器的实例 ID：在位的外置盘 + 上次弹出记录的桥节点。"""
+def _target_ids(monitor, external_disks, extra_ids=()):
+    """收集用于定位集线器的实例 ID：在位的外置盘 + 上次弹出记录的桥节点 + 指定槽位。"""
     ids = [getattr(d, "pnp_id", "") or "" for d in external_disks]
+    ids.extend(extra_ids or ())
     try:
         for entry in monitor.get_reactivation_targets():
             ids.append(entry.get("instance_id") or "")
@@ -68,8 +69,12 @@ def _target_ids(monitor, external_disks):
 
 
 def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
-                    sleep=time.sleep, enumerate_disks=None):
+                    sleep=time.sleep, enumerate_disks=None,
+                    extra_ids=(), slot_id=None):
     """执行「重新识别盘位」流程，返回结果字典（不向界面线程抛异常）。
+
+    extra_ids: 额外的锚点实例 ID（按槽位恢复时传入该槽位的 pnp_id）
+    slot_id:   指定槽位身份；返回结果里会用 slot_present 告知该槽位是否恢复
 
     返回::
 
@@ -81,12 +86,13 @@ def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
           "deep": bool,                  # 是否走了深度恢复
           "added": [型号...],            # 新识别到的外置盘
           "scan": {...} | None,          # 监控服务重扫结果
+          "slot_present": bool | None,   # 指定槽位是否已恢复
           "error": str (可选),
         }
     """
     enumerate_disks = enumerate_disks or (lambda: DeviceManager.get_physical_disks())
     result = {"ok": True, "before": [], "targeted": None, "bus_scan": None,
-              "deep": False, "added": [], "scan": None}
+              "deep": False, "added": [], "scan": None, "slot_present": None}
 
     before_disks = _external_disks(enumerate_disks=enumerate_disks)
     before_keys = {_signature(d) for d in before_disks}
@@ -97,7 +103,7 @@ def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
     # 1) 针对性重枚举：盘位所属的 USB 集线器（子设备会被重新创建）
     try:
         result["targeted"] = Win32API.reenumerate_usb_buses(
-            _target_ids(monitor, before_disks))
+            _target_ids(monitor, before_disks, extra_ids))
     except Exception as exc:
         logging.exception("[Reactivate] 集线器重枚举异常")
         result["targeted"] = {"anchors": [], "reenumerated": [], "failed": [],
@@ -134,8 +140,17 @@ def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
     new_keys = {_signature(d) for d in disks} - before_keys
     added = [getattr(d, "model", "") or "?" for d in disks if _signature(d) in new_keys]
     result["added"] = added
-    logging.info("[Reactivate] 完成：新增外置盘=%s 重枚举=%s 总线扫描=%s 深度恢复=%s",
+    # 指定槽位：告知界面该槽位是否已恢复（按槽位身份判断，不依赖型号）
+    if slot_id:
+        try:
+            result["slot_present"] = bool(monitor.is_slot_present(slot_id))
+        except Exception as exc:
+            logging.warning("[Reactivate] 判断槽位是否恢复失败: %s", exc)
+            result["slot_present"] = False
+    logging.info("[Reactivate] 完成：新增外置盘=%s 重枚举=%s 总线扫描=%s 深度恢复=%s "
+                 "指定槽位恢复=%s",
                  added or "-",
                  (result["targeted"] or {}).get("reenumerated") or "-",
-                 result["bus_scan"] or "-", result["deep"])
+                 result["bus_scan"] or "-", result["deep"],
+                 result["slot_present"] if slot_id else "-")
     return result

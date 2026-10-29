@@ -58,13 +58,15 @@ def execute_eject(monitor, identity, progress=None):
             monitor.config_manager.save_config()
             monitor.remember_reactivation_target(
                 eject_target["instance_id"], identity.get("model", ""),
-                identity.get("ui_serial") or identity["serial"])
+                identity.get("ui_serial") or identity["serial"],
+                identity.get("managed_id", ""))
         elif result.sleep_attempted or result.state == "recovery_required":
             monitor.quarantine_eject(pnp)
             # 隔离/未完成的弹出同样可能已经卸载了盘位节点，也让「重新识别盘位」能恢复
             monitor.remember_reactivation_target(
                 eject_target["instance_id"], identity.get("model", ""),
-                identity.get("ui_serial") or identity["serial"])
+                identity.get("ui_serial") or identity["serial"],
+                identity.get("managed_id", ""))
         return asdict(result)
     except Exception as exc:
         result.error = str(exc)
