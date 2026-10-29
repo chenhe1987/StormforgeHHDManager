@@ -792,6 +792,29 @@ class MonitorService(threading.Thread):
             self.config_manager.set_sleeping_disks([])
         self.last_inventory_scan_time = 0
 
+    # ------------------------------------------- 盘位重新识别（v1.3.93）
+    def get_reactivation_targets(self):
+        """被安全弹出过的盘位桥节点（最近的在前），供「重新识别盘位」使用。"""
+        try:
+            return self.config_manager.get_reactivation_targets()
+        except Exception as exc:
+            logging.warning("读取盘位恢复记录失败: %s", exc)
+            return []
+
+    def remember_reactivation_target(self, instance_id, model="", serial=""):
+        """记录本次弹出卸载掉的盘位桥节点。
+
+        弹出会卸载盘位的 USB 桥节点；把盘插回同一盘位时 Windows 不会自动重建，
+        必须由「重新识别盘位」按这个节点/其父集线器重新枚举。
+        """
+        if not instance_id:
+            return
+        try:
+            self.config_manager.add_reactivation_target(instance_id, model, serial)
+            logging.info("[Reactivate] 已记录待恢复的盘位节点: %s (%s)", instance_id, model)
+        except Exception as exc:
+            logging.warning("记录盘位恢复目标失败: %s", exc)
+
     # ------------------------------------------------- 热插拔即时发现（v1.3.89）
 
     @staticmethod

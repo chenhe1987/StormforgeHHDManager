@@ -2,6 +2,7 @@ import json
 import os
 import logging
 import sys
+import time
 import winreg
 import subprocess
 import shutil
@@ -51,7 +52,11 @@ class ConfigManager:
             # 物理盘清单的兜底轮询间隔（秒）。设备到达事件会立即触发重扫，
             # 这个轮询只用于兜住"广播丢失/被事务跳过"的情况；0 = 只靠事件。
             # 实测一次全量枚举约 0.44 秒、零句柄泄漏、无磁盘 I/O。
-            "device_inventory_interval_seconds": 120
+            "device_inventory_interval_seconds": 120,
+            # 被安全弹出后"卸载掉的盘位桥节点"记录，供「重新识别盘位」精确恢复
+            # （弹出时 CM_Request_Device_EjectW 会卸载盘位的 USB 桥节点，
+            #  之后把盘插回同一盘位，Windows 不会自动重建它）
+            "reactivation_targets": []
         }
         if not os.path.exists(self.filename):
             return default_config
@@ -148,6 +153,35 @@ class ConfigManager:
 
     def set_device_inventory_interval(self, seconds):
         self.config["device_inventory_interval_seconds"] = max(0, int(seconds))
+        self.save_config()
+
+    # ---------------------------------------------- 盘位重新识别（v1.3.93）
+    def get_reactivation_targets(self):
+        """被安全弹出过的盘位桥节点记录（最近的在前）。"""
+        entries = self.config.get("reactivation_targets", []) or []
+        return [e for e in entries if isinstance(e, dict) and e.get("instance_id")]
+
+    def add_reactivation_target(self, instance_id, model="", serial=""):
+        """记录一个被弹出的盘位桥节点，供「重新识别盘位」精确重枚举。
+
+        弹出会卸载盘位的 USB 桥节点，之后即使把盘插回同一盘位，Windows 也不会
+        自动重建它——需要按这个节点或其父集线器重新枚举。
+        """
+        if not instance_id:
+            return
+        entries = [e for e in self.get_reactivation_targets()
+                   if (e.get("instance_id") or "").upper() != instance_id.upper()]
+        entries.insert(0, {
+            "instance_id": instance_id,
+            "model": model or "",
+            "serial": serial or "",
+            "time": int(time.time()),
+        })
+        self.config["reactivation_targets"] = entries[:32]
+        self.save_config()
+
+    def clear_reactivation_targets(self):
+        self.config["reactivation_targets"] = []
         self.save_config()
 
     def set_disk_managed(self, disk_id, managed):

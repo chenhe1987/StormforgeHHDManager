@@ -34,8 +34,14 @@ def execute_eject(monitor, identity, progress=None):
         if pnp.upper() in monitor.eject_quarantine:
             raise RuntimeError("磁盘仍处于上次停转后的隔离状态，不能重复访问。请重新连接设备后恢复。")
         snapshot = inventory(disk_index=index)
+        # 记录本次弹出卸载掉的盘位桥节点（v1.3.93）：
+        # 之后把盘插回同一盘位时，Windows 不会自动重建该节点，需要「重新识别盘位」。
+        eject_target = {"instance_id": ""}
+
         def record(event, data):
             logging.info("[EjectTransaction] disk=%s event=%s data=%s", index, event, data)
+            if event == "validated" and isinstance(data, dict):
+                eject_target["instance_id"] = data.get("eject_target") or ""
             if progress:
                 progress(event)
             # Persist intent before E6: a crash or timeout must not restart SMART.
@@ -50,8 +56,15 @@ def execute_eject(monitor, identity, progress=None):
             monitor.eject_quarantine.discard(pnp.upper())
             monitor.config_manager.config["eject_quarantine"] = sorted(monitor.eject_quarantine)
             monitor.config_manager.save_config()
+            monitor.remember_reactivation_target(
+                eject_target["instance_id"], identity.get("model", ""),
+                identity.get("ui_serial") or identity["serial"])
         elif result.sleep_attempted or result.state == "recovery_required":
             monitor.quarantine_eject(pnp)
+            # 隔离/未完成的弹出同样可能已经卸载了盘位节点，也让「重新识别盘位」能恢复
+            monitor.remember_reactivation_target(
+                eject_target["instance_id"], identity.get("model", ""),
+                identity.get("ui_serial") or identity["serial"])
         return asdict(result)
     except Exception as exc:
         result.error = str(exc)

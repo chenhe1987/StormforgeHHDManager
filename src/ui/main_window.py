@@ -500,6 +500,7 @@ class MainWindow(QMainWindow):
     update_data_signal = Signal(list)
     _refresh_done_signal = Signal(dict)
     _wake_done_signal = Signal(dict)
+    _reactivate_done_signal = Signal(dict)
     # 注意：后台线程里**不能**用 QTimer.singleShot 回主线程——它依赖调用线程的
     # 事件循环，普通 threading.Thread 没有事件循环，回调永远不会触发
     # （表现为按钮一直停在“正在弹出.../正在深度休眠...”）。跨线程回主线程必须用信号。
@@ -515,7 +516,7 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.92"
+        self.version = "1.3.93"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
@@ -552,6 +553,7 @@ class MainWindow(QMainWindow):
         self.update_data_signal.connect(self.handle_data_update)
         self._refresh_done_signal.connect(self._on_refresh_done)
         self._wake_done_signal.connect(self._on_wake_complete)
+        self._reactivate_done_signal.connect(self._on_reactivate_done)
         self._eject_done_signal.connect(self._on_eject_complete)
         self._spindown_done_signal.connect(self._on_spin_down_complete)
         self._eject_progress_signal.connect(self._on_eject_progress)
@@ -657,10 +659,35 @@ class MainWindow(QMainWindow):
         """)
         self.refresh_btn.clicked.connect(self.on_refresh_clicked)
         self.settings_layout.addWidget(self.refresh_btn)
-        self.refresh_warning = QLabel("如设备未出现，建议关闭读写任务后重启对应硬盘柜。")
+        self.refresh_warning = QLabel(
+            "如设备未出现，点下方「重新识别盘位」让 Windows 重新挂载被弹出的盘位；"
+            "仍无效时再重启对应硬盘柜。")
         self.refresh_warning.setWordWrap(True)
         self.refresh_warning.setStyleSheet("color: #8f9bac; font-size: 12px;")
         self.settings_layout.addWidget(self.refresh_warning)
+
+        # 1.5 重新识别盘位（安全弹出后把盘插回同一盘位，Windows 不会自动重建该盘位节点）
+        self.reactivate_btn = QPushButton("重新识别盘位")
+        self.reactivate_btn.setToolTip(
+            "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
+            "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
+            "只做设备重枚举，不读取磁盘数据，不会唤醒正在休眠的盘。")
+        self.reactivate_btn.setObjectName("ReactivateButton")
+        self.reactivate_btn.setFixedHeight(36)
+        self.reactivate_btn.setStyleSheet("""
+            QPushButton#ReactivateButton {
+                background-color: #ffb300;
+                color: #1a1a1a;
+                border: none;
+                border-radius: 4px;
+                font-weight: bold;
+                font-size: 13px;
+            }
+            QPushButton#ReactivateButton:hover { background-color: #ffc233; }
+            QPushButton#ReactivateButton:disabled { background-color: #6b5a1e; color: #999999; }
+        """)
+        self.reactivate_btn.clicked.connect(self.on_reactivate_clicked)
+        self.settings_layout.addWidget(self.reactivate_btn)
 
 
         # 2. Check Update Button (Purple accent)
@@ -1537,6 +1564,65 @@ class MainWindow(QMainWindow):
             self.status_label.setText('已刷新管理硬盘的状态')
         else:
             QMessageBox.warning(self, '刷新失败', result.get('error', '未知错误'))
+
+    @Slot()
+    def on_reactivate_clicked(self):
+        """让 Windows 重新枚举被安全弹出卸载的盘位（v1.3.93）。
+
+        背景：安全弹出会卸载盘位的 USB 桥节点；把盘插回**同一盘位**后系统不会
+        自动重建它（连 WM_DEVICECHANGE 都不会发），表现为"插了盘却认不到"。
+        这里在后台线程做 PnP 重枚举，完成后重扫并提示恢复了哪几个盘位。
+        """
+        if self._eject_active is not None:
+            QMessageBox.warning(self, "操作进行中", "弹出事务尚未结束，请稍后再试。")
+            return
+        self.reactivate_btn.setText("正在重新识别盘位...")
+        self.reactivate_btn.setEnabled(False)
+        self.status_label.setText("正在让 Windows 重新枚举硬盘柜盘位（可能需要几秒）...")
+        logging.info("[Reactivate] 用户点击「重新识别盘位」")
+
+        def worker():
+            try:
+                from src.core.bay_reactivation import reactivate_bays
+                self._reactivate_done_signal.emit(reactivate_bays(self.monitor_service))
+            except Exception as exc:
+                logging.exception("[Reactivate] 重新识别盘位失败")
+                self._reactivate_done_signal.emit({"ok": False, "error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_reactivate_done(self, result):
+        self.reactivate_btn.setText("重新识别盘位")
+        self.reactivate_btn.setEnabled(True)
+        if not result.get("ok"):
+            self.status_label.setText("重新识别盘位失败")
+            QMessageBox.warning(self, "重新识别盘位失败", result.get("error") or "未知错误")
+            return
+
+        added = result.get("added") or []
+        if added:
+            self.status_label.setText(f"已重新识别到 {len(added)} 块外置硬盘")
+            self.show_notification("重新识别盘位完成",
+                                   f"已重新识别到 {len(added)} 块外置硬盘：{'、'.join(added[:4])}")
+            QMessageBox.information(
+                self, "重新识别盘位完成",
+                "已重新识别到 %d 块外置硬盘：\n%s\n\n"
+                "如果是新插入的盘，请按需勾选“纳入管理”。"
+                % (len(added), "\n".join(f"· {m}" for m in added[:8])))
+            return
+
+        self.status_label.setText("未识别到新盘位")
+        logging.warning("[Reactivate] 未识别到新盘位: targeted=%s bus=%s deep=%s",
+                        result.get("targeted"), result.get("bus_scan"), result.get("deep"))
+        message = (
+            "Windows 仍未重新枚举到插回的硬盘。请依次检查：\n"
+            "1. 硬盘是否插到底，盘位指示灯是否亮；\n"
+            "2. 硬盘柜电源与 USB 线是否正常（其它盘位还能看到吗）；\n"
+            "3. 再点一次本按钮；仍然无效时重启硬盘柜电源。"
+        )
+        if result.get("targeted") or result.get("bus_scan") or result.get("deep"):
+            message += "\n\n（本次已执行设备重枚举/总线扫描，耗时较长属正常。）"
+        QMessageBox.warning(self, "未识别到新盘位", message)
 
     def show_refresh_result(self, has_issue, recovery_success, logs):
         """显示刷新结果对话框"""

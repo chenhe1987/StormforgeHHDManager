@@ -663,6 +663,19 @@ fail-closed 的边界只有一个：**DISMOUNT 也失败**时立即中止，不�
 28. **关机停转"未命中目标"必须让用户看得见**：它只在关机服务日志里留一行 WARNING，用户看不到。
     侧栏对"外置且未纳入管理"的盘给出醒目提示（**不改变**白名单匹配规则——换柜子/换 USB 口后
     需要重新勾选"纳入管理"）。
+29. **安全弹出会卸载盘位的 USB 桥节点，必须提供"重新识别盘位"恢复手段**：
+    `CM_Request_Device_EjectW` 卸载的是盘位的 USB 桥节点（不只是磁盘节点）。桥芯片本身仍在
+    总线上、没有任何变化，所以把盘插回**同一盘位**时 Windows **不会重建节点、也不会发
+    WM_DEVICECHANGE** —— 热插拔自动重扫（v1.3.89）在这里完全没有事件可收，表现为
+    "系统认不到这块盘"，只能重启柜子/系统。
+    恢复办法：定位该盘位所属的**最近 USB 集线器**，对它做
+    `CM_Reenumerate_DevNode(RETRY_INSTALLATION|SYNCHRONOUS)`；失败再回退到
+    根节点重枚举 + `pnputil /scan-devices`，最后才是重启异常设备/控制器。
+    只做 PnP 重枚举：不读盘、不发 ATA、不唤醒休眠盘；只碰最近的集线器，避免波及共用
+    键盘鼠标。锚点来源 = 当前在位的外置盘 + 弹出时记录的 `reactivation_targets`。
+30. **弹出事务必须记录 `validated` 事件里的 `eject_target`**（桥节点实例 ID）：
+    否则"整个柜子只剩一块盘"时没有线索可定位集线器，恢复只能靠全局扫描。
+    记录要去重、最近的在前、有上限（32 条），并持久化到 `app_config.json`。
 19. **`device_inventory_interval_seconds = 0` 的语义是"只靠设备事件"**，
     不要在 `_get_cached_or_scan_disks_locked` 里写成 `now - last >= 0`（恒真 = 每次都重新枚举）。
 

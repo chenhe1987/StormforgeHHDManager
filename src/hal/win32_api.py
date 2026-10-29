@@ -503,6 +503,120 @@ class Win32API:
             logging.error(f"执行硬件扫描时发生异常: {e}")
             return False
 
+    # ------------------------- 盘位重新识别（v1.3.93）
+    # 安全弹出时 CM_Request_Device_EjectW 会卸载盘位的 USB 桥节点；把盘插回**同一盘位**
+    # 后 Windows 不会自动重建它（连设备到达事件都没有），于是系统"不认识"这块盘。
+    # 这里通过对**父集线器**做同步深度重枚举来重新创建被卸载的子节点。
+
+    @staticmethod
+    def collect_usb_reactivation_anchors(instance_ids, max_depth=8):
+        """把磁盘/桥的实例 ID 归集到**最近的 USB 集线器父节点**。
+
+        只取最近的一个集线器：重枚举集线器会让它下面的子设备重新被创建，
+        同时尽量不波及与硬盘柜共用同一集线器的键盘/鼠标等设备。
+        """
+        anchors, seen = [], set()
+        try:
+            cfgmgr32 = ctypes.WinDLL('cfgmgr32')
+        except Exception as exc:
+            logging.warning("[Reactivate] 加载 cfgmgr32 失败: %s", exc)
+            return anchors
+        for instance_id in instance_ids or ():
+            if not instance_id:
+                continue
+            inst = wintypes.DWORD()
+            located = cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(inst), instance_id, 0)
+            if located != 0:
+                # 被弹出卸载的节点通常只剩"幽灵"记录
+                located = cfgmgr32.CM_Locate_DevNodeW(
+                    ctypes.byref(inst), instance_id, CM_LOCATE_DEVNODE_PHANTOM)
+            if located != 0:
+                logging.info("[Reactivate] 节点已不可定位（可能彻底卸载）: %s", instance_id)
+                continue
+            current = inst
+            for _ in range(max_depth):
+                parent = wintypes.DWORD()
+                if cfgmgr32.CM_Get_Parent(ctypes.byref(parent), current, 0) != 0:
+                    break
+                node_id = Win32API._get_devnode_id(parent) or ""
+                service = (Win32API._get_devnode_property(parent, 0x00000005) or "").upper()
+                if node_id.upper().startswith("USB\\") and service in ("USBHUB3", "USBHUB"):
+                    if node_id.upper() not in seen:
+                        seen.add(node_id.upper())
+                        anchors.append(node_id)
+                    break
+                current = parent
+        return anchors
+
+    @staticmethod
+    def reenumerate_device_tree(instance_id):
+        """对指定设备节点做一次同步深度重枚举（其子设备会被重新创建）。"""
+        try:
+            cfgmgr32 = ctypes.WinDLL('cfgmgr32')
+            inst = wintypes.DWORD()
+            res = cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(inst), instance_id, 0)
+            if res != 0:
+                res = cfgmgr32.CM_Locate_DevNodeW(
+                    ctypes.byref(inst), instance_id, CM_LOCATE_DEVNODE_PHANTOM)
+            if res != 0:
+                logging.info("[Reactivate] 无法定位节点 %s (CR=%s)", instance_id, res)
+                return False
+            # CM_REENUMERATE_RETRY_INSTALLATION | CM_REENUMERATE_SYNCHRONOUS
+            res = cfgmgr32.CM_Reenumerate_DevNode(inst, 0x00000001 | 0x00000002)
+            if res == 0:
+                logging.info("[Reactivate] 已重枚举节点: %s", instance_id)
+                return True
+            logging.warning("[Reactivate] 重枚举失败 %s (CR=%s)", instance_id, res)
+        except Exception as exc:
+            logging.error("[Reactivate] 重枚举异常 %s: %s", instance_id, exc)
+        return False
+
+    @staticmethod
+    def reenumerate_usb_buses(instance_ids=()):
+        """重新枚举给定设备附近的 USB 集线器，让被卸载的盘位节点重新出现。"""
+        anchors = Win32API.collect_usb_reactivation_anchors(instance_ids)
+        reenumerated, failed = [], []
+        for anchor in anchors:
+            if Win32API.reenumerate_device_tree(anchor):
+                reenumerated.append(anchor)
+            else:
+                failed.append(anchor)
+        logging.info("[Reactivate] USB 集线器重枚举: 成功=%s 失败=%s",
+                     reenumerated or "-", failed or "-")
+        return {"anchors": anchors, "reenumerated": reenumerated, "failed": failed}
+
+    @staticmethod
+    def rescan_bus(deep=False):
+        """让 Windows 重新扫描硬件总线（等价于设备管理器"扫描检测硬件改动"）。
+
+        deep=False：根节点重枚举 + pnputil /scan-devices（快，不重启其它设备）；
+        deep=True ：额外恢复异常设备（代码 47/45/22）与问题控制器（慢）。
+        """
+        result = {"root": False, "pnputil": False, "deep": bool(deep)}
+        try:
+            cfgmgr32 = ctypes.WinDLL('cfgmgr32')
+            root = wintypes.DWORD()
+            if cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(root), None, 0) == 0:
+                result["root"] = cfgmgr32.CM_Reenumerate_DevNode(
+                    root, 0x00000001 | 0x00000002) == 0
+        except Exception as exc:
+            logging.warning("[Reactivate] 根节点重枚举失败: %s", exc)
+        try:
+            proc = subprocess.run(["pnputil", "/scan-devices"],
+                                  capture_output=True, text=True, timeout=30)
+            result["pnputil"] = proc.returncode == 0
+            logging.info("[Reactivate] pnputil /scan-devices 返回码=%s", proc.returncode)
+        except Exception as exc:
+            logging.warning("[Reactivate] pnputil 扫描失败: %s", exc)
+        if deep:
+            try:
+                result["recovered"] = Win32API.force_recover_problem_devices()
+                result["safe_remove"] = Win32API.restart_safe_removed_devices()
+            except Exception as exc:
+                logging.warning("[Reactivate] 深度恢复失败: %s", exc)
+        logging.info("[Reactivate] 总线扫描结果: %s", result)
+        return result
+
     @staticmethod
     def restart_safe_removed_devices():
         """
