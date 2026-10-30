@@ -193,5 +193,42 @@ class SlotReactivationTests(unittest.TestCase):
         self.assertIsNone(result["slot_present"])
 
 
+class UiWiringStaticTests(unittest.TestCase):
+    """静态检查：防止再次出现"同一控件被加进两个布局"这类把整页 UI 弄坏的错误。
+
+    v1.3.95 实测：把「重新识别盘位」按钮从底部设置区移到列表上方时，漏删了
+    `self.settings_layout.addWidget(self.reactivate_btn)` → 同一控件被加进两个布局，
+    Qt 会把它重新 parent，整个侧栏布局错乱（用户反馈"整个ui界面坏掉了"）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (Path(__file__).resolve().parents[1]
+                    / "src" / "ui" / "main_window.py").read_text(encoding="utf-8")
+
+    def test_reactivate_button_added_to_exactly_one_layout(self):
+        self.assertEqual(self.text.count("addWidget(self.reactivate_btn)"), 1)
+
+    def test_no_leftover_in_settings_layout(self):
+        self.assertNotIn("settings_layout.addWidget(self.reactivate_btn)", self.text)
+
+    def test_slot_button_added_once(self):
+        self.assertEqual(self.text.count("addWidget(self.reactivate_slot_btn)"), 1)
+
+    def test_button_labels_have_no_special_glyphs(self):
+        """特殊符号（如 ⟳）在部分字体下会渲染成方块，看起来像 UI 坏了。"""
+        for glyph in ("⟳", "↻", "⏻"):
+            self.assertNotIn(glyph, self.text)
+
+    def test_placeholder_row_has_inline_action(self):
+        """未在位槽位行内必须自带「重新识别」按钮（不用先选中再去右边找）。"""
+        self.assertIn("_reactivate_slot_from_row", self.text)
+        self.assertIn('slot_action = QPushButton("重新识别")', self.text)
+
+    def test_refresh_hint_mentions_difference(self):
+        """刷新提示必须写清「刷新」= 只读 SMART，不能恢复被弹出的盘位。"""
+        self.assertIn("无法恢复被弹出的盘位", self.text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -46,14 +46,19 @@ def _set_probe_backoff(monitor, serial, status, now, failures=None):
         return
     backoff = _probe_state(monitor)
     previous = backoff.get(serial, (0, 0, status))
+    next_try = now + MonitorService.PROBE_BACKOFF_SECONDS
+    if previous[1] and previous[1] > now:
+        # 退避已生效：只续期，不累计失败次数、也不重复告警
+        # （否则空闲槽位会每 10 秒刷一条 WARNING，实测 1 分钟刷 10 条）
+        backoff[serial] = (previous[0], next_try, status)
+        return
     count = (previous[0] + 1) if failures is None else max(previous[0] + 1, failures)
     if count < MonitorService.PROBE_BACKOFF_FAILURES and failures is None:
         backoff[serial] = (count, 0, status)
         return
-    next_try = now + MonitorService.PROBE_BACKOFF_SECONDS
     backoff[serial] = (count, next_try, status)
-    logging.warning("盘位 %s 连续 %d 次读取失败（%s），暂停检测 %d 秒",
-                    serial, count, status, MonitorService.PROBE_BACKOFF_SECONDS)
+    logging.warning("盘位 %s 读取失败（%s），暂停检测 %d 秒",
+                    serial, status, MonitorService.PROBE_BACKOFF_SECONDS)
 
 
 def _clear_probe_backoff(monitor, serial):
@@ -367,6 +372,8 @@ class MonitorService(threading.Thread):
                 logging.info("盘位 %s (%s) 无介质/未就绪（型号为空），本轮不读取 SMART",
                              disk.index, serial)
                 _set_probe_backoff(self, serial, "无介质/未就绪", current_time, failures=1)
+                # 标记"本轮已决定过"，让调度按退避窗口后再来（否则每 10 秒重复进入本分支）
+                self._defer_disk_check(serial, current_time, self.PROBE_BACKOFF_SECONDS)
                 ui_data.append({
                     "index": disk.index, "model": "（空盘位/未就绪）",
                     "serial": serial, "pnp_id": disk.pnp_id or "", "managed_id": managed_id,
@@ -383,6 +390,7 @@ class MonitorService(threading.Thread):
                 remaining = int(backoff_entry[1] - current_time)
                 logging.debug("盘位 %s (%s) 处于失败退避中（还有 %d 秒，状态=%s），本轮跳过检测",
                               disk.index, disk.model, remaining, backoff_entry[2])
+                self._defer_disk_check(serial, current_time, max(0, remaining))
                 ui_data.append({
                     "index": disk.index, "model": disk.model,
                     "serial": serial, "pnp_id": disk.pnp_id or "", "managed_id": managed_id,
@@ -805,6 +813,20 @@ class MonitorService(threading.Thread):
         """从盘/桥的 PnP 实例 ID 提取"柜子"标识（VEN_/PROD_ 部分）。"""
         parts = (pnp_id or "").upper().split("\\")
         return parts[1] if len(parts) >= 2 else (pnp_id or "").upper()
+
+    def _defer_disk_check(self, serial, now, seconds):
+        """把某盘位的"下次到期时间"推到 seconds 秒后（配合失败退避使用）。
+
+        check_disks_schedule 用 `now - last_check >= interval` 判断是否到期，
+        这里反解出 last_check，让它在退避结束时刚好到期——既不空转，也不错过重试。
+        """
+        if not serial:
+            return
+        try:
+            interval = int(self.config_manager.get_disk_interval(serial))
+        except Exception:
+            interval = 0
+        self.disk_last_check_times[serial] = now - max(0, interval) + max(0, int(seconds))
 
     def _persist_slots(self, force=False):
         """把槽位清单写入配置（节流：正常最多每 30 秒写一次）。"""

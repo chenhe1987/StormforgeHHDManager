@@ -290,5 +290,44 @@ class DeviceChangeClearsBackoffTests(unittest.TestCase):
         self.assertNotIn(BAY_SERIAL, _probe_state(m), "换盘/重插后应解除退避")
 
 
+class BackoffNoSpamTests(unittest.TestCase):
+    """退避生效后不能反复告警/反复进入检测（v1.3.95 实测 1 分钟刷 10 条 WARNING）。"""
+
+    def _monitor(self):
+        disk = new_disk(index=3, serial=BAY_SERIAL, model="")
+        return make_probe_monitor(
+            disk, whitelist={f"{disk.pnp_id.upper()}|{BAY_SERIAL}"})
+
+    def test_empty_bay_logs_warning_once(self):
+        m = self._monitor()
+        with patch("src.core.monitor_service.ASMCommander", ExplodingCommander), \
+             patch("src.core.monitor_service.logging") as fake_log:
+            for _ in range(5):
+                m._check_all_smart_impl(force=False, target_disks=None)
+        warnings = [call for call in fake_log.warning.call_args_list
+                    if "暂停检测" in str(call)]
+        self.assertEqual(len(warnings), 1, "重复进入空槽位时不应反复告警")
+
+    def test_empty_bay_defers_schedule(self):
+        m = self._monitor()
+        before = time.time()
+        with patch("src.core.monitor_service.ASMCommander", ExplodingCommander):
+            m._check_all_smart_impl(force=False, target_disks=None)
+        last = m.disk_last_check_times.get(BAY_SERIAL)
+        self.assertIsNotNone(last, "空槽位也要标记已检查，避免每 10 秒重复进入")
+        interval = m.config_manager.get_disk_interval(BAY_SERIAL)
+        # 反解：now - last = interval - 300 → 300 秒后正好到期
+        self.assertAlmostEqual(before - last, interval - MonitorService.PROBE_BACKOFF_SECONDS,
+                               delta=5)
+
+    def test_backoff_count_does_not_grow_while_active(self):
+        m = self._monitor()
+        with patch("src.core.monitor_service.ASMCommander", ExplodingCommander):
+            for _ in range(4):
+                m._check_all_smart_impl(force=False, target_disks=None)
+        entry = _probe_state(m)[BAY_SERIAL]
+        self.assertEqual(entry[0], 1, "退避生效后失败次数不应继续累计（应在 1 保持不变）")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -516,7 +516,7 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.95"
+        self.version = "1.3.96"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
@@ -623,7 +623,7 @@ class MainWindow(QMainWindow):
         # 全局「重新识别盘位」：放在列表正上方（以前藏在底部设置区，用户找不到）。
         # 作用：安全弹出会卸载该盘位的 USB 桥节点，把盘插回同一盘位后 Windows 不会
         # 自动重建，也不发设备事件；点此让 Windows 重新枚举盘位。
-        self.reactivate_btn = QPushButton("⟳  重新识别盘位（找不到刚插回的盘就点这里）")
+        self.reactivate_btn = QPushButton("重新识别盘位（不是刷新）")
         self.reactivate_btn.setToolTip(
             "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
             "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
@@ -692,14 +692,16 @@ class MainWindow(QMainWindow):
         self.refresh_btn.clicked.connect(self.on_refresh_clicked)
         self.settings_layout.addWidget(self.refresh_btn)
         self.refresh_warning = QLabel(
-            "如设备未出现，点上方琥珀色「重新识别盘位」按钮，让 Windows 重新挂载被弹出的盘位；"
-            "仍无效时再重启对应硬盘柜。")
+            "注意区分：列表上方的「重新识别盘位」是让 Windows 重新挂载被弹出的盘位"
+            "（用于「弹出后插回却认不到」）；本按钮（刷新硬盘状态）只是重新读取 SMART "
+            "健康数据，无法恢复被弹出的盘位。")
         self.refresh_warning.setWordWrap(True)
         self.refresh_warning.setStyleSheet("color: #8f9bac; font-size: 12px;")
         self.settings_layout.addWidget(self.refresh_warning)
 
         # 说明：「重新识别盘位」按钮已移到列表上方（列表区），这里不再重复放置。
-        self.settings_layout.addWidget(self.reactivate_btn)
+        # ⚠ 不要把 self.reactivate_btn 再加进 settings_layout：同一控件加进两个布局
+        #   会被 Qt 重新 parent，导致整个侧栏布局错乱（v1.3.95 实测 UI 坏掉的原因）。
 
 
         # 2. Check Update Button (Purple accent)
@@ -905,7 +907,7 @@ class MainWindow(QMainWindow):
         # 按槽位操作：选中某个槽位（含"已弹出/未识别"的槽位行）后，可单独重新识别它
         self.reactivate_slot_btn = QPushButton("重新识别此盘位")
         self.reactivate_slot_btn.setObjectName("ReactivateSlotButton")
-        self.reactivate_slot_btn.setFixedWidth(180)
+        self.reactivate_slot_btn.setFixedWidth(165)
         self.reactivate_slot_btn.setToolTip(
             "只让 Windows 重新枚举**当前选中的这个盘位**（恢复被安全弹出卸载的槽位）。\n"
             "不读取磁盘数据、不唤醒休眠盘。")
@@ -1502,8 +1504,24 @@ class MainWindow(QMainWindow):
             status_label.setStyleSheet(f"color: {base_color.name()}; font-size: 13px;")
             text_layout.addWidget(name_label)
             text_layout.addWidget(status_label)
-            row_layout.addWidget(checkbox, 0, Qt.AlignVCenter)
+            if not slot_missing:
+                row_layout.addWidget(checkbox, 0, Qt.AlignVCenter)
+            if slot_missing:
+                # 槽位行：直接在行内给一个「重新识别」按钮，不用先选中再去右边找
+                slot_action = QPushButton("重新识别")
+                slot_action.setFixedSize(84, 34)
+                slot_action.setStyleSheet("""
+                    QPushButton { background-color: #ffb300; color: #1a1a1a; border: none;
+                                  border-radius: 4px; font-weight: bold; font-size: 12px; }
+                    QPushButton:hover { background-color: #ffc233; }
+                """)
+                slot_action.setToolTip("让 Windows 重新枚举这个槽位（恢复被安全弹出卸载的盘位）")
+                slot_action.clicked.connect(
+                    lambda *_args, row=item, row_data=disk:
+                    self._reactivate_slot_from_row(row, row_data))
             row_layout.addLayout(text_layout, 1)
+            if slot_missing:
+                row_layout.addWidget(slot_action, 0, Qt.AlignVCenter)
 
             checkbox.clicked.connect(
                 lambda checked, row=item, did=managed_id: self._on_whitelist_changed(row, did, checked))
@@ -1524,6 +1542,15 @@ class MainWindow(QMainWindow):
         # 更新详情面板（如果当前有选中的）
         if self.sidebar.currentItem():
             self.on_disk_selected(self.sidebar.currentItem())
+
+    def _reactivate_slot_from_row(self, item, disk):
+        """槽位行内的「重新识别」按钮：直接恢复该槽位。"""
+        try:
+            self.sidebar.setCurrentItem(item)
+        except Exception:
+            pass
+        slot_id = (disk or {}).get("slot_id") or (disk or {}).get("managed_id")
+        self.on_reactivate_clicked(slot_id=slot_id, slot_row=disk)
 
     def _select_disk_row(self, item):
         self.sidebar.setCurrentItem(item)
@@ -1690,7 +1717,7 @@ class MainWindow(QMainWindow):
         self.on_reactivate_clicked(slot_id=slot_id, slot_row=disk)
 
     def _on_reactivate_done(self, result):
-        self.reactivate_btn.setText("⟳  重新识别盘位（找不到刚插回的盘就点这里）")
+        self.reactivate_btn.setText("重新识别盘位（不是刷新）")
         self.reactivate_btn.setEnabled(True)
         # 按当前选中行重新计算按钮可用状态（占位槽位/内置盘不同）
         current = self.sidebar.currentItem()
@@ -2633,6 +2660,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'monitor_service') and self.monitor_service.shutdown_mode:
             event.accept()
             return
-        if self.tray_icon.isVisible():
+        # 托盘创建失败（极少数环境）时不能因此卡住关不掉窗口
+        tray = getattr(self, 'tray_icon', None)
+        if tray is not None and tray.isVisible():
             self.hide()
             event.ignore()

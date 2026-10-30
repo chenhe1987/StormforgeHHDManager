@@ -54,6 +54,26 @@ from src.utils.paths import get_base_path, get_resource_path
 # 设置单例运行检测
 shared_mem_key = "StormForgeDiskManager_UniqueKey_v1"
 
+def _install_exception_logging():
+    """把未捕获异常（含 Qt 槽函数里的）写进 app.log。
+
+    为什么需要：PySide6 的槽函数抛异常只打到 stderr，打包后的 GUI 没有控制台，
+    异常就彻底消失了——v1.3.95 用户报"整个 UI 坏掉"，日志里却一条错误都没有。
+    """
+    def _hook(exc_type, exc_value, exc_tb):
+        import traceback as _tb
+        text = "".join(_tb.format_exception(exc_type, exc_value, exc_tb))
+        logging.error("未捕获异常（界面/后台线程）:\n%s", text)
+
+    sys.excepthook = _hook
+    try:
+        import threading as _threading
+        _threading.excepthook = lambda args: _hook(
+            args.exc_type, args.exc_value, args.exc_traceback)
+    except Exception:
+        pass
+
+
 def main():
     # 1. 基础路径准备
     base_dir = get_base_path()
@@ -97,6 +117,7 @@ def main():
     root_logger.addHandler(file_handler)
     root_logger.addHandler(operation_handler)
     root_logger.addHandler(console_handler)
+    _install_exception_logging()
 
     # LocalSystem 关机服务入口；主 GUI 只负责注册服务并冻结后台访问。
     if "--shutdown-service" in sys.argv:
