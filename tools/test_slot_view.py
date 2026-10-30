@@ -212,8 +212,9 @@ class UiWiringStaticTests(unittest.TestCase):
     def test_no_leftover_in_settings_layout(self):
         self.assertNotIn("settings_layout.addWidget(self.reactivate_btn)", self.text)
 
-    def test_slot_button_added_once(self):
-        self.assertEqual(self.text.count("addWidget(self.reactivate_slot_btn)"), 1)
+    def test_right_side_reactivate_button_removed(self):
+        """右侧「重新识别此盘位」与左侧槽位行重复，v1.3.98 已删除（只保留左侧入口）。"""
+        self.assertNotIn("reactivate_slot_btn", self.text)
 
     def test_button_labels_have_no_special_glyphs(self):
         """特殊符号（如 ⟳）在部分字体下会渲染成方块，看起来像 UI 坏了。"""
