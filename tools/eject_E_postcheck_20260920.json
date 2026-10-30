@@ -1,0 +1,38 @@
+﻿{
+    "At":  "2026-09-20T21:40:40.1022138+08:00",
+    "Disks":  [
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "WUH721816ALE6L4",
+                      "InstanceId":  "SCSI\\DISK\u0026VEN_ASMT\u0026PROD_ASMT105X\\7\u00263155961F\u00260\u0026000000"
+                  },
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "Samsung SSD 980 PRO 1TB",
+                      "InstanceId":  "SCSI\\DISK\u0026VEN_NVME\u0026PROD_SAMSUNG_SSD_980\\5\u00263A57438A\u00260\u0026000000"
+                  },
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "WD Blue SN580 2TB",
+                      "InstanceId":  "SCSI\\DISK\u0026VEN_NVME\u0026PROD_WD_BLUE_SN580_2T\\5\u0026226DFA0F\u00260\u0026000000"
+                  },
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "HGST HUS728T8TALE6L4",
+                      "InstanceId":  "SCSI\\DISK\u0026VEN_HGST\u0026PROD_HUS728T8TALE6L4\\4\u00262EE479D7\u00260\u0026070000"
+                  },
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "ASMT ASMT105x USB Device",
+                      "InstanceId":  "USBSTOR\\DISK\u0026VEN_ASMT\u0026PROD_ASMT105X\u0026REV_0\\AAAABBBB0008\u00260"
+                  },
+                  {
+                      "Status":  "OK",
+                      "FriendlyName":  "ASMT ASMT105x USB Device",
+                      "InstanceId":  "USBSTOR\\DISK\u0026VEN_ASMT\u0026PROD_ASMT105X\u0026REV_0\\AAAABBBB0009\u00260"
+                  }
+              ],
+    "Events":  [
+
+               ]
+}

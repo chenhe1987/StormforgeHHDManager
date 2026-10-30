@@ -959,6 +959,22 @@ class MonitorService(threading.Thread):
         except Exception as exc:
             logging.warning("标记槽位已弹出失败: %s", exc)
 
+    def mark_slot_failed(self, disk_index):
+        """弹出失败（PnP 拒绝）但磁盘已停转/离线：标记槽位，界面提示可手动恢复。"""
+        try:
+            for disk in self.cached_disks or []:
+                if getattr(disk, "index", None) != disk_index:
+                    continue
+                slot = _slot_state(self).get(disk_id(disk))
+                if slot:
+                    slot["state"] = "failed_offline"
+                    slot["ejected_at"] = int(time.time())
+                    self._persist_slots(force=True)
+                    logging.info("[Slot] 槽位标记为弹出失败（已离线）: %s", disk_id(disk))
+                return
+        except Exception as exc:
+            logging.warning("标记槽位弹出失败状态出错: %s", exc)
+
     def get_slot_placeholders(self, present_rows=None):
         """返回"已知但当前不在位"的槽位行，供界面按槽位显示。
 
@@ -989,7 +1005,11 @@ class MonitorService(threading.Thread):
                 "serial": slot.get("serial") or "",
                 "pnp_id": slot.get("pnp_id") or "",
                 "managed_id": sid, "is_removable": True, "interface": "USB",
-                "status": ("已安全弹出，槽位待恢复" if ejected else "槽位未识别（可重新识别）"),
+                "status": (
+                    "已安全弹出，槽位待恢复" if ejected else
+                    "上次弹出失败（磁盘已停转离线），点「重新识别」恢复"
+                    if slot.get("state") == "failed_offline" else
+                    "槽位未识别（可重新识别）"),
                 "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
                 "attributes": [], "slot_ata_serial": slot.get("ata_serial") or "",
                 "slot_last_seen": slot.get("last_seen") or 0,

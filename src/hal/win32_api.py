@@ -618,6 +618,47 @@ class Win32API:
         return result
 
     @staticmethod
+    def bring_offline_disk_online(serial=None, disk_number=None):
+        """把被留在"离线"状态的磁盘恢复在线（弹出被 PnP 拒绝时的恢复手段）。
+
+        只在**用户手动**点「重新识别此盘位」时调用：E6 之后自动路径绝不唤醒磁盘，
+        但用户明确要求恢复时，必须解除离线，否则系统/本程序都看不到这块盘
+        （v1.3.96 实测：PnP veto 后磁盘停在"已离线+已停转"，界面上看起来像盘丢了）。
+        """
+        if serial:
+            safe = str(serial).replace("'", "").strip()
+            script = (
+                "$d = Get-Disk -ErrorAction SilentlyContinue | Where-Object {{ $_.SerialNumber -eq '{0}' }};"
+                "if (-not $d) {{ 'not-found'; exit 0 }};"
+                "if (-not $d.IsOffline) {{ 'already-online'; exit 0 }};"
+                "Set-Disk -Number $d.Number -IsOffline $false -ErrorAction Stop;"
+                "'online'"
+            ).format(safe)
+        elif disk_number is not None:
+            script = (
+                "$d = Get-Disk -Number {0} -ErrorAction SilentlyContinue;"
+                "if (-not $d) {{ 'not-found'; exit 0 }};"
+                "if (-not $d.IsOffline) {{ 'already-online'; exit 0 }};"
+                "Set-Disk -Number {0} -IsOffline $false -ErrorAction Stop;"
+                "'online'"
+            ).format(int(disk_number))
+        else:
+            return False, "no target"
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=40)
+            detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            ok = proc.returncode == 0 and "not-found" not in detail
+            logging.info("[Reactivate] 恢复离线磁盘在线: serial=%s number=%s -> %r (rc=%s)",
+                         serial, disk_number, detail, proc.returncode)
+            return ok, detail
+        except Exception as exc:
+            logging.warning("[Reactivate] 恢复离线磁盘失败: %s", exc)
+            return False, str(exc)
+
+    @staticmethod
     def restart_safe_removed_devices():
         """
         查找并重启处于“准备安全删除”状态（代码 47）的设备。

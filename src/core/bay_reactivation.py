@@ -100,6 +100,18 @@ def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
     logging.info("[Reactivate] 开始重新识别盘位：当前外置盘 %d 块 %s",
                  len(before_disks), result["before"] or "")
 
+    # 0) 弹出被拒绝时磁盘会被留在"离线"状态：先解除离线
+    #    （只在用户手动恢复时做；E6 之后的自动路径绝不唤醒磁盘）
+    if slot_id and "|" in slot_id:
+        try:
+            ok, detail = Win32API.bring_offline_disk_online(serial=slot_id.split("|", 1)[1])
+            result["offline_recovery"] = {"ok": ok, "detail": detail}
+            if ok:
+                disks = _wait_for_new_disks(before_keys, wait_seconds, sleep, enumerate_disks)
+        except Exception as exc:
+            logging.warning("[Reactivate] 恢复离线磁盘异常: %s", exc)
+            result["offline_recovery"] = {"ok": False, "detail": str(exc)}
+
     # 1) 针对性重枚举：盘位所属的 USB 集线器（子设备会被重新创建）
     try:
         result["targeted"] = Win32API.reenumerate_usb_buses(
@@ -119,6 +131,20 @@ def reactivate_bays(monitor, wait_seconds=5.0, deep_fallback=True,
             logging.exception("[Reactivate] 总线扫描异常")
             result["bus_scan"] = {"error": str(exc)}
         disks = _wait_for_new_disks(before_keys, wait_seconds, sleep, enumerate_disks)
+
+    # 2.5) 升级：重启盘位所属的 USB 集线器（Disable→Enable 等），强制其子设备重新枚举。
+    #      简单重枚举无法救回"USB 端口被弹出后挂起"的桥节点，重启集线器可以。
+    if not ({_signature(d) for d in disks} - before_keys):
+        restarted = []
+        for anchor in (result["targeted"] or {}).get("anchors") or []:
+            try:
+                if Win32API.restart_device_via_pnputil(anchor):
+                    restarted.append(anchor)
+            except Exception as exc:
+                logging.warning("[Reactivate] 重启集线器失败 %s: %s", anchor, exc)
+        result["hub_restart"] = restarted
+        if restarted:
+            disks = _wait_for_new_disks(before_keys, wait_seconds, sleep, enumerate_disks)
 
     # 3) 仍没有：深度恢复（重启异常设备/问题控制器）——最慢，放最后
     if not ({_signature(d) for d in disks} - before_keys) and deep_fallback:

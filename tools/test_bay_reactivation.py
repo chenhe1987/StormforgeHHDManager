@@ -236,6 +236,7 @@ class EjectRemembersTargetTests(unittest.TestCase):
             config_manager=Config(),
             mark_disk_ejected=lambda *a: None,
             remember_reactivation_target=lambda *a: recorded.append(a),
+            mark_slot_failed=lambda *a: None,
         )
         monitor.quarantine_eject = lambda pnp: monitor.eject_quarantine.add(pnp.upper())
         return monitor

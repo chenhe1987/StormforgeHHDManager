@@ -516,7 +516,7 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.96"
+        self.version = "1.3.97"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
@@ -904,7 +904,9 @@ class MainWindow(QMainWindow):
 
         self.actions_layout.addSpacing(10)
 
-        # 按槽位操作：选中某个槽位（含"已弹出/未识别"的槽位行）后，可单独重新识别它
+        # 按槽位操作按钮：这里只创建（样式），实际加入布局在新版详情面板的 header 里
+        # ⚠ 旧详情面板会被下方新面板整体清空重建；若在这里 addWidget 而不在新面板再添加，
+        #   控件会变成"没有布局管理的孤儿"，停在 (0,0) 被拉成一个大色块（v1.3.96 实测）。
         self.reactivate_slot_btn = QPushButton("重新识别此盘位")
         self.reactivate_slot_btn.setObjectName("ReactivateSlotButton")
         self.reactivate_slot_btn.setFixedWidth(165)
@@ -921,7 +923,6 @@ class MainWindow(QMainWindow):
         """)
         self.reactivate_slot_btn.setEnabled(False)
         self.reactivate_slot_btn.clicked.connect(self.on_reactivate_slot_clicked)
-        self.actions_layout.addWidget(self.reactivate_slot_btn)
         self.actions_layout.addStretch()
         self.detail_layout.addLayout(self.actions_layout)
 
@@ -1164,6 +1165,9 @@ class MainWindow(QMainWindow):
         self.eject_button.setFixedWidth(190)
         action_layout.addWidget(self.spin_down_button)
         action_layout.addWidget(self.eject_button)
+        # 按槽位恢复按钮：跟着"休眠/弹出"一起放进新 header，缺了它就会变成孤儿色块
+        self.reactivate_slot_btn.setFixedWidth(150)
+        action_layout.addWidget(self.reactivate_slot_btn)
         header_layout.addLayout(action_layout)
         self.detail_layout.addWidget(header_card)
 
@@ -2410,7 +2414,8 @@ class MainWindow(QMainWindow):
             isolated = result.get("sleep_attempted") or result.get("state") == "recovery_required"
             message = result.get("error") or "Windows 未完成设备移除。"
             if isolated:
-                message += "\n磁盘保持隔离，停转/弹出状态未完全确认。请勿重复读盘或直接拔盘。"
+                message += ("\n磁盘保持隔离（已停转并离线）。"
+                            "要恢复使用，请点「重新识别此盘位」（会解除离线并重新挂载）。")
             self.status_label.setText(message)
             self.eject_button.setEnabled(not isolated and getattr(self, 'current_disk_managed', False))
             self.spin_down_button.setEnabled(not isolated and getattr(self, 'current_disk_managed', False))

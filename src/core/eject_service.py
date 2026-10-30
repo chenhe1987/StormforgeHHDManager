@@ -47,6 +47,9 @@ def execute_eject(monitor, identity, progress=None):
             # Persist intent before E6: a crash or timeout must not restart SMART.
             if event == "sleep_dispatch":
                 monitor.quarantine_eject(pnp)
+            monitor.mark_slot_failed(index)
+            result.error = (result.error or "") + "；磁盘已停转并保持在离线状态，"
+            result.error += "可点「重新识别此盘位」恢复在线后继续使用。"
         backend = WindowsBackend(snapshot, identity["serial"], record,
                                  owner_pid=os.getpid(), expected_pnp=pnp)
         backend.allow_dismount_without_lock = _allow_dismount_without_lock(monitor)
