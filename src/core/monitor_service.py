@@ -828,6 +828,70 @@ class MonitorService(threading.Thread):
             interval = 0
         self.disk_last_check_times[serial] = now - max(0, interval) + max(0, int(seconds))
 
+    # 槽位显示参数（v1.3.99）：只显示最近可恢复的槽位，其余折叠进"历史槽位"
+    RECENT_SLOT_RESTORE_HOURS = 24
+    MAX_VISIBLE_SLOT_ROWS = 2
+    SLOT_UNKNOWN_TTL_DAYS = 14
+
+    @staticmethod
+    def _canonical_pnp_stem(pnp_id):
+        """同一物理盘位的不同身份（SCSI 磁盘节点 / USBSTOR 桥占位）归一到同一个 stem。"""
+        parts = (pnp_id or "").upper().split("\\")
+        stem = parts[1] if len(parts) >= 2 else (pnp_id or "").upper()
+        idx = stem.find("&REV")
+        if idx > 0:
+            stem = stem[:idx]
+        return stem
+
+    @classmethod
+    def _slot_key(cls, pnp_id, serial):
+        """槽位主键 = 设备族 stem + 桥接序列号。
+
+        同一个盘位的 SCSI 磁盘节点与 USBSTOR 桥占位两条记录会得到同一个主键；
+        同一柜子换 USB 口后 pnp 实例不同、序列号不变，也会归并到同一条。
+        """
+        stem = cls._canonical_pnp_stem(pnp_id)
+        serial_key = "".join(str(serial or "").split()).upper()
+        return f"{stem}|{serial_key}" if stem and serial_key else ""
+
+    @staticmethod
+    def _blank_slot(key, serial=""):
+        return {
+            "slot_key": key, "slot_id": "", "pnp_id": "", "serial": serial or "",
+            "enclosure": "", "model": "", "ata_serial": "",
+            "last_seen": 0, "ejected_at": 0, "seeded_at": 0, "state": "unknown",
+        }
+
+    @staticmethod
+    def _state_rank(state):
+        return {"present": 0, "ejected": 1, "failed_offline": 2, "unknown": 3}.get(state, 9)
+
+    @classmethod
+    def _merge_slot_records(cls, a, b):
+        """合并同一槽位的多条记录（双身份/换口）：保留磁盘节点身份与最新状态。"""
+        if not a:
+            return dict(b)
+        if not b:
+            return dict(a)
+        primary = a if cls._state_rank(a.get("state")) <= cls._state_rank(b.get("state")) else b
+        secondary = b if primary is a else a
+        scsi = next((r for r in (a, b)
+                     if (r.get("pnp_id") or "").upper().startswith("SCSI\\")),
+                    primary)
+        merged = dict(primary)
+        merged["slot_key"] = a.get("slot_key") or b.get("slot_key")
+        merged["slot_id"] = scsi.get("slot_id") or primary.get("slot_id") or ""
+        merged["pnp_id"] = scsi.get("pnp_id") or primary.get("pnp_id") or ""
+        merged["serial"] = primary.get("serial") or scsi.get("serial") or ""
+        merged["enclosure"] = primary.get("enclosure") or scsi.get("enclosure") or ""
+        merged["model"] = primary.get("model") or secondary.get("model") or ""
+        merged["ata_serial"] = primary.get("ata_serial") or secondary.get("ata_serial") or ""
+        merged["last_seen"] = max(a.get("last_seen") or 0, b.get("last_seen") or 0)
+        merged["ejected_at"] = max(a.get("ejected_at") or 0, b.get("ejected_at") or 0)
+        seeds = [x for x in (a.get("seeded_at") or 0, b.get("seeded_at") or 0) if x]
+        merged["seeded_at"] = min(seeds) if seeds else 0
+        return merged
+
     def _persist_slots(self, force=False):
         """把槽位清单写入配置（节流：正常最多每 30 秒写一次）。"""
         now = time.time()
@@ -840,181 +904,292 @@ class MonitorService(threading.Thread):
             logging.warning("保存槽位清单失败: %s", exc)
 
     def _load_slots(self):
-        """加载持久化槽位清单（老用户首次升级时为空，靠 _learn_slots 补种）。"""
+        """加载槽位清单，并把旧格式（按 pnp|serial 一条条存）迁移/合并到 canonical 主键。"""
         try:
             entries = self.config_manager.get_slot_inventory()
         except Exception as exc:
             logging.warning("读取槽位清单失败: %s", exc)
             entries = []
-        self._slots = {entry["slot_id"]: dict(entry) for entry in entries}
-        if self._slots:
-            logging.info("已加载 %d 个已知槽位", len(self._slots))
-        # 弹出记录里带槽位身份（v1.3.95+）：即使槽位清单丢了（换机/清配置）也能补回显示
+        slots = {}
+        migrated = False
+        for entry in entries:
+            serial = entry.get("serial") or ""
+            pnp = entry.get("pnp_id") or ""
+            existing_id = entry.get("slot_id") or ""
+            if existing_id and "|" in existing_id and (not pnp or not serial):
+                pnp, _, serial = existing_id.partition("|")
+            key = entry.get("slot_key") or self._slot_key(pnp, serial)
+            if not key:
+                continue
+            record = self._blank_slot(key, serial)
+            for field in ("slot_id", "pnp_id", "enclosure", "model", "ata_serial", "state"):
+                if entry.get(field):
+                    record[field] = entry[field]
+            record["pnp_id"] = record["pnp_id"] or pnp
+            record["serial"] = record["serial"] or serial
+            record["enclosure"] = record["enclosure"] or self._canonical_pnp_stem(pnp)
+            for field in ("last_seen", "ejected_at", "seeded_at"):
+                try:
+                    record[field] = int(entry.get(field) or 0)
+                except (TypeError, ValueError):
+                    record[field] = 0
+            if not entry.get("slot_key"):
+                migrated = True
+            slots[key] = self._merge_slot_records(slots.get(key), record) if slots.get(key) else record
+        self._slots = slots
         seeded = 0
         try:
-            slots = self._slots
             for target in self.config_manager.get_reactivation_targets():
-                slot_id = (target.get("slot_id") or "").strip()
-                if not slot_id or slot_id in slots or "|" not in slot_id:
+                sid = (target.get("slot_id") or "").strip()
+                if not sid or "|" not in sid:
                     continue
-                pnp = slot_id.split("|", 1)[0]
-                slots[slot_id] = {
-                    "slot_id": slot_id, "pnp_id": pnp,
-                    "serial": slot_id.split("|", 1)[1],
-                    "enclosure": self._enclosure_of(pnp),
-                    "model": target.get("model") or "",
-                    "ata_serial": target.get("serial") or "",
-                    "last_seen": 0, "state": "ejected",
-                }
+                pnp, _, serial = sid.partition("|")
+                key = self._slot_key(pnp, serial)
+                if not key or key in slots:
+                    continue
+                record = self._blank_slot(key, serial)
+                record.update({"slot_id": sid, "pnp_id": pnp,
+                               "enclosure": self._canonical_pnp_stem(pnp),
+                               "model": target.get("model") or "",
+                               "ata_serial": target.get("serial") or "",
+                               "state": "ejected",
+                               "ejected_at": int(target.get("time") or 0)})
+                slots[key] = record
                 seeded += 1
         except Exception as exc:
             logging.warning("按弹出记录补种槽位失败: %s", exc)
-        if seeded:
-            logging.info("按弹出记录补种 %d 个槽位", seeded)
+        if slots:
+            logging.info("已加载 %d 个已知槽位（迁移=%s, 弹出记录补种=%d）",
+                         len(slots), migrated, seeded)
+        self._prune_slots()
+        if migrated or seeded:
             self._persist_slots(force=True)
 
-    def _learn_slots(self, disks):
-        """用最近一次枚举学习/刷新槽位清单，并按白名单补种"缺失的槽位"。
-
-        关键：老版本结束时可能已把某槽位弹出卸载，升级后它根本不在枚举里——
-        只按枚举学槽位的话，用户再也看不到那个槽位。所以再用"同柜子 + 白名单"
-        把缺失的槽位补回来，界面才能给它「重新识别此盘位」入口。
-        """
-        enclosures = set()
-        present_ids = set()
+    def _prune_slots(self, now=None):
+        """清理过期槽位：白名单补种(unknown)超过 14 天未见 → 移除（不再永久占记录）。"""
+        now = time.time() if now is None else now
+        ttl = self.SLOT_UNKNOWN_TTL_DAYS * 86400
         slots = _slot_state(self)
+        removed = []
+        for key, record in list(slots.items()):
+            if record.get("state") != "unknown":
+                continue
+            stamp = record.get("last_seen") or record.get("seeded_at") or 0
+            if stamp and now - stamp > ttl:
+                slots.pop(key, None)
+                removed.append(key)
+        if removed:
+            logging.info("[Slot] 清理超过 %d 天未见的槽位记录 %d 个: %s",
+                         self.SLOT_UNKNOWN_TTL_DAYS, len(removed), removed)
+            self._persist_slots(force=True)
+        return removed
+
+    def _upsert_slot(self, pnp_id, serial, **fields):
+        """按 canonical 主键新建/更新一条槽位记录，返回记录（失败返回 None）。"""
+        key = self._slot_key(pnp_id, serial)
+        if not key:
+            return None
+        slots = _slot_state(self)
+        record = dict(slots.get(key) or self._blank_slot(key, serial))
+        record["slot_key"] = key
+        record["serial"] = serial or record.get("serial") or ""
+        if pnp_id:
+            record["pnp_id"] = pnp_id
+            record["enclosure"] = self._canonical_pnp_stem(pnp_id)
+        for field, value in fields.items():
+            if value:
+                record[field] = value
+        slots[key] = record
+        return record
+
+    def _learn_slots(self, disks):
+        """用最近一次枚举学习/刷新槽位清单，并补种缺失槽位（同槽位自动合并）。"""
+        enclosures = set()
+        present_keys = set()
+        now = int(time.time())
         for disk in disks or []:
             if not getattr(disk, "is_removable", False):
                 continue
-            sid = disk_id(disk)
-            if not sid:
+            pnp = getattr(disk, "pnp_id", "") or ""
+            serial = getattr(disk, "serial_number", "") or ""
+            key = self._slot_key(pnp, serial)
+            if not key:
                 continue
-            present_ids.add(sid)
-            enclosure = self._enclosure_of(getattr(disk, "pnp_id", ""))
-            enclosures.add(enclosure)
-            previous = slots.get(sid, {})
-            model = (getattr(disk, "model", "") or "").strip() or previous.get("model", "")
-            slots[sid] = {
-                "slot_id": sid,
-                "pnp_id": getattr(disk, "pnp_id", "") or "",
-                "serial": getattr(disk, "serial_number", "") or "",
-                "enclosure": enclosure,
-                "model": model,
-                "ata_serial": _bay_identity_state(self).get(
-                    getattr(disk, "serial_number", ""), previous.get("ata_serial", "")),
-                "last_seen": int(time.time()),
-                "state": "present",
-            }
+            present_keys.add(key)
+            enclosures.add(self._canonical_pnp_stem(pnp))
+            self._upsert_slot(
+                pnp, serial, state="present", last_seen=now, slot_id=disk_id(disk),
+                model=(getattr(disk, "model", "") or "").strip(),
+                ata_serial=_bay_identity_state(self).get(serial, ""))
         try:
             whitelist = self.config_manager.get_managed_disk_whitelist()
         except Exception:
             whitelist = set()
+        known_ids = {record.get("slot_id") for record in _slot_state(self).values()
+                     if record.get("slot_id")}
         for managed in whitelist:
-            if managed in slots or "|" not in managed:
+            if managed in known_ids or "|" not in managed:
                 continue
-            pnp = managed.split("|", 1)[0]
-            if self._enclosure_of(pnp) not in enclosures:
+            pnp, _, serial = managed.partition("|")
+            if self._canonical_pnp_stem(pnp) not in enclosures:
                 continue          # 柜子不在位时不凭空造槽位
-            slots[managed] = {
-                "slot_id": managed, "pnp_id": pnp, "serial": managed.split("|", 1)[1],
-                "enclosure": self._enclosure_of(pnp), "model": "",
-                "ata_serial": "", "last_seen": 0, "state": "unknown",
-            }
-            logging.info("[Slot] 按白名单补种缺失槽位: %s", managed)
-        # 用弹出记录补充"上次是什么盘"：升级后槽位行不至于只显示"未知硬盘"
+            record = self._upsert_slot(pnp, serial, state="unknown",
+                                       slot_id=managed, seeded_at=now)
+            if record:
+                logging.info("[Slot] 按白名单补种历史槽位: %s", managed)
         try:
             for target in self.config_manager.get_reactivation_targets():
-                slot_id = (target.get("slot_id") or "").strip()
-                slot = slots.get(slot_id) if slot_id else None
-                if not slot or slot_id in present_ids:
+                sid = (target.get("slot_id") or "").strip()
+                if not sid or "|" not in sid:
                     continue
-                if not slot.get("model") and target.get("model"):
-                    slot["model"] = target["model"]
-                if not slot.get("ata_serial") and target.get("serial"):
-                    slot["ata_serial"] = target["serial"]
-                slot["state"] = "ejected"
+                pnp, _, serial = sid.partition("|")
+                key = self._slot_key(pnp, serial)
+                record = _slot_state(self).get(key)
+                if not record or key in present_keys:
+                    continue
+                if target.get("model"):
+                    record["model"] = record.get("model") or target["model"]
+                if target.get("serial"):
+                    record["ata_serial"] = record.get("ata_serial") or target["serial"]
+                if record.get("state") == "unknown":
+                    record["state"] = "ejected"
+                    record["ejected_at"] = record.get("ejected_at") or int(target.get("time") or now)
         except Exception as exc:
             logging.warning("补充槽位上次硬盘信息失败: %s", exc)
+        self._prune_slots(time.time())
         self._persist_slots()
-        return present_ids
+        return present_keys
+
+    def _present_slot_identities(self):
+        keys, ids = set(), set()
+        for disk in self.cached_disks or []:
+            ids.add(disk_id(disk))
+            key = self._slot_key(getattr(disk, "pnp_id", ""), getattr(disk, "serial_number", ""))
+            if key:
+                keys.add(key)
+        return keys, ids
 
     def is_slot_present(self, slot_id):
+        """判断槽位是否在位。slot_id 可以是槽位主键，也可以兼容旧的 pnp|serial 身份。"""
         if not slot_id:
             return False
-        return any(disk_id(d) == slot_id for d in (self.cached_disks or []))
+        keys, ids = self._present_slot_identities()
+        if slot_id in keys or slot_id in ids:
+            return True
+        if "|" in slot_id:
+            pnp, _, serial = slot_id.partition("|")
+            return self._slot_key(pnp, serial) in keys
+        return False
+
+    def _slot_of_disk_index(self, disk_index):
+        for disk in self.cached_disks or []:
+            if getattr(disk, "index", None) == disk_index:
+                key = self._slot_key(getattr(disk, "pnp_id", ""), getattr(disk, "serial_number", ""))
+                return _slot_state(self).get(key)
+        return None
 
     def mark_slot_ejected(self, disk_index):
         """把某盘位标记为"已安全弹出/槽位已卸载"，界面据此显示可恢复的槽位行。"""
         try:
-            for disk in self.cached_disks or []:
-                if getattr(disk, "index", None) != disk_index:
-                    continue
-                slot = _slot_state(self).get(disk_id(disk))
-                if slot:
-                    slot["state"] = "ejected"
-                    slot["ejected_at"] = int(time.time())
-                    self._persist_slots(force=True)
-                    logging.info("[Slot] 槽位已标记为已弹出: %s", disk_id(disk))
-                return
+            slot = self._slot_of_disk_index(disk_index)
+            if slot:
+                slot["state"] = "ejected"
+                slot["ejected_at"] = int(time.time())
+                self._persist_slots(force=True)
+                logging.info("[Slot] 槽位已标记为已弹出: %s", slot.get("slot_key"))
         except Exception as exc:
             logging.warning("标记槽位已弹出失败: %s", exc)
 
     def mark_slot_failed(self, disk_index):
         """弹出失败（PnP 拒绝）但磁盘已停转/离线：标记槽位，界面提示可手动恢复。"""
         try:
-            for disk in self.cached_disks or []:
-                if getattr(disk, "index", None) != disk_index:
-                    continue
-                slot = _slot_state(self).get(disk_id(disk))
-                if slot:
-                    slot["state"] = "failed_offline"
-                    slot["ejected_at"] = int(time.time())
-                    self._persist_slots(force=True)
-                    logging.info("[Slot] 槽位标记为弹出失败（已离线）: %s", disk_id(disk))
-                return
+            slot = self._slot_of_disk_index(disk_index)
+            if slot:
+                slot["state"] = "failed_offline"
+                slot["ejected_at"] = int(time.time())
+                self._persist_slots(force=True)
+                logging.info("[Slot] 槽位标记为弹出失败（已离线）: %s", slot.get("slot_key"))
         except Exception as exc:
             logging.warning("标记槽位弹出失败状态出错: %s", exc)
 
-    def get_slot_placeholders(self, present_rows=None):
-        """返回"已知但当前不在位"的槽位行，供界面按槽位显示。
+    def remove_slot_record(self, slot_key):
+        """清除一条历史槽位记录（界面"清除记录"用）。"""
+        if not slot_key:
+            return False
+        if _slot_state(self).pop(slot_key, None) is not None:
+            self._persist_slots(force=True)
+            logging.info("[Slot] 已清除槽位记录: %s", slot_key)
+            return True
+        return False
 
-        只显示：① 同柜子还有其它盘位在位（说明柜子接着，这个槽位被卸载/空置）；
-        ② 刚被本程序安全弹出过的槽位（state=ejected）。
-        整柜不在位时不显示占位行，避免界面出现一堆"幽灵槽位"。
-        """
-        cache_ids = {disk_id(d) for d in (self.cached_disks or [])}
-        present_ids = set(cache_ids)
-        for row in present_rows or []:
-            if row.get("managed_id"):
-                present_ids.add(row["managed_id"])
-        enclosures_present = {
-            self._enclosure_of(getattr(d, "pnp_id", ""))
-            for d in (self.cached_disks or []) if getattr(d, "is_removable", False)
+    def _slot_row(self, key, slot):
+        state = slot.get("state")
+        if state == "ejected":
+            status = "已安全弹出，点「恢复槽位」找回"
+        elif state == "failed_offline":
+            status = "上次弹出失败（已停转离线），点「恢复槽位」"
+        else:
+            status = "槽位未识别（可恢复）"
+        return {
+            "slot": True, "slot_missing": True, "slot_key": key,
+            "slot_id": slot.get("slot_id") or key,
+            "index": None, "sort_index": 9000,
+            "model": slot.get("model") or "未知硬盘",
+            "serial": slot.get("serial") or "",
+            "pnp_id": slot.get("pnp_id") or "",
+            "managed_id": slot.get("slot_id") or key,
+            "is_removable": True, "interface": "USB",
+            "status": status,
+            "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
+            "attributes": [], "slot_ata_serial": slot.get("ata_serial") or "",
+            "slot_last_seen": slot.get("last_seen") or 0,
+            "slot_enclosure": slot.get("enclosure") or "",
+            "slot_state": state or "",
         }
-        placeholders = []
-        for sid, slot in _slot_state(self).items():
-            if sid in present_ids:
+
+    def _present_keys_from_rows(self, present_rows):
+        keys = set()
+        for row in present_rows or []:
+            key = self._slot_key(row.get("pnp_id", ""), row.get("serial", ""))
+            if key:
+                keys.add(key)
+        return keys
+
+    def get_slot_view(self, present_rows=None):
+        """返回 {"rows": 近期可恢复槽位（最多 2 行）, "hidden": 其余历史槽位}。
+
+        只把"最近 24 小时内确实被本程序弹出/弹出失败、且当前不在位"的槽位放进列表；
+        白名单补种的历史槽位、以及更早的记录都折叠进"历史槽位"。
+        """
+        now = time.time()
+        present_keys = self._present_keys_from_rows(present_rows)
+        present_keys |= self._present_slot_identities()[0]
+        recent, others = [], []
+        for key, slot in _slot_state(self).items():
+            if key in present_keys:
                 continue
-            if slot.get("enclosure") not in enclosures_present and slot.get("state") != "ejected":
-                continue
-            ejected = slot.get("state") == "ejected"
-            placeholders.append({
-                "slot": True, "slot_missing": True, "slot_id": sid,
-                "index": None, "sort_index": 9000 + len(placeholders),
-                "model": slot.get("model") or "未知硬盘",
-                "serial": slot.get("serial") or "",
-                "pnp_id": slot.get("pnp_id") or "",
-                "managed_id": sid, "is_removable": True, "interface": "USB",
-                "status": (
-                    "已安全弹出，槽位待恢复" if ejected else
-                    "上次弹出失败（磁盘已停转离线），点「重新识别」恢复"
-                    if slot.get("state") == "failed_offline" else
-                    "槽位未识别（可重新识别）"),
-                "temp": "N/A", "reallocated": "N/A", "pending": "N/A",
-                "attributes": [], "slot_ata_serial": slot.get("ata_serial") or "",
-                "slot_last_seen": slot.get("last_seen") or 0,
-            })
-        return placeholders
+            state = slot.get("state")
+            if state in ("ejected", "failed_offline"):
+                stamp = slot.get("ejected_at") or slot.get("last_seen") or 0
+                if not stamp or now - stamp <= self.RECENT_SLOT_RESTORE_HOURS * 3600:
+                    recent.append((stamp, key, slot))
+                    continue
+            others.append((slot.get("last_seen") or slot.get("seeded_at") or 0, key, slot))
+        recent.sort(key=lambda item: -item[0])
+        others.sort(key=lambda item: -item[0])
+        rows = [self._slot_row(key, slot)
+                for _, key, slot in recent[:self.MAX_VISIBLE_SLOT_ROWS]]
+        folded = recent[self.MAX_VISIBLE_SLOT_ROWS:] + others
+        return {"rows": rows,
+                "hidden": [self._slot_row(key, slot) for _, key, slot in folded]}
+
+    def get_slot_placeholders(self, present_rows=None):
+        """兼容旧调用：只返回列表中可见的近期可恢复槽位行。"""
+        return self.get_slot_view(present_rows)["rows"]
+
+    def get_hidden_slot_rows(self, present_rows=None):
+        """返回折叠进"历史槽位"弹窗的槽位行。"""
+        return self.get_slot_view(present_rows)["hidden"]
 
     def _note_bay_identity(self, bay_serial, disk, real_serial):
         """同一盘位插入**另一块盘**时，作废旧盘残留的缓存。
@@ -1031,7 +1206,8 @@ class MonitorService(threading.Thread):
         previous = bay_serials.get(bay_serial)
         bay_serials[bay_serial] = real_serial
         # 槽位行（未在位时）用它显示"上次是哪块盘"，便于用户确认恢复的是哪个槽位
-        slot = _slot_state(self).get(disk_id(disk))
+        slot = _slot_state(self).get(
+            self._slot_key(getattr(disk, "pnp_id", ""), getattr(disk, "serial_number", "")))
         if slot is not None:
             slot["ata_serial"] = real_serial
             slot["model"] = ((getattr(disk, "model", "") or "").strip()

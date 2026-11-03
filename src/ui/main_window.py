@@ -143,6 +143,62 @@ class LogDialog(QDialog):
         clipboard.setText(self.text_edit.toPlainText())
         QMessageBox.information(self, "提示", "日志已复制到剪贴板")
 
+class SlotHistoryDialog(QDialog):
+    """历史槽位：白名单补种/更早日期的槽位记录，可逐个恢复或清除。"""
+
+    def __init__(self, rows, on_restore, on_remove, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("历史槽位")
+        self.resize(680, 460)
+        self.setStyleSheet("background-color:#1e1e1e; color:#ffffff;")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        hint = QLabel(
+            "以下槽位当前未被识别（多为白名单历史记录）。\n"
+            "「恢复槽位」= 让 Windows 重新枚举该盘位的设备节点（不是恢复盘内数据）；"
+            "「清除记录」= 把它从历史中移除。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#aaaaaa; font-size:12px; padding-bottom:8px;")
+        layout.addWidget(hint)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setSpacing(8)
+        for row in rows:
+            line = QHBoxLayout()
+            enclosure = (row.get("slot_enclosure") or "硬盘柜").replace("DISK&", "")
+            label = QLabel("{} · {} · 上次 {}".format(
+                enclosure, row.get("serial") or "?", row.get("model") or "未知"))
+            label.setToolTip(row.get("slot_id") or "")
+            label.setStyleSheet("color:#dddddd; font-size:13px;")
+            restore_btn = QPushButton("恢复槽位")
+            restore_btn.setFixedSize(96, 30)
+            restore_btn.setStyleSheet(
+                "QPushButton { background:#ffb300; color:#1a1a1a; border:none;"
+                " border-radius:4px; font-weight:bold; font-size:12px; }")
+            remove_btn = QPushButton("清除记录")
+            remove_btn.setFixedSize(84, 30)
+            remove_btn.setStyleSheet(
+                "QPushButton { background:#333333; color:#dddddd; border:1px solid #555;"
+                " border-radius:4px; font-size:12px; }")
+            restore_btn.clicked.connect(lambda *_, r=row: on_restore(r))
+            remove_btn.clicked.connect(lambda *_, r=row, b=remove_btn:
+                                       (on_remove(r), b.setEnabled(False)))
+            line.addWidget(label, 1)
+            line.addWidget(restore_btn, 0)
+            line.addWidget(remove_btn, 0)
+            content_layout.addLayout(line)
+        content_layout.addStretch()
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        close_btn = QPushButton("关闭")
+        close_btn.setFixedHeight(34)
+        close_btn.clicked.connect(self.accept)
+        layout.addWidget(close_btn)
+
+
 class ReportDialog(QDialog):
     _upload_finished = Signal(dict)
 
@@ -516,9 +572,11 @@ class MainWindow(QMainWindow):
         logging.info("正在初始化 MainWindow...")
         super().__init__()
         self._silent_mode = silent_mode
-        self.version = "1.3.98"
+        self.version = "1.3.99"
         # 未纳入管理的外置盘提示：记录上次提示过的集合，避免每次都弹通知
         self._unmanaged_hint_key = ()
+        # 折叠进"历史槽位"弹窗的槽位行（由 monitor.get_slot_view 计算）
+        self._hidden_slot_rows = []
         self.setWindowTitle(f"疾风知硬盘柜管理程序 v{self.version}")
         self.resize(1220, 800)
         self.setMinimumSize(1040, 680)
@@ -623,7 +681,7 @@ class MainWindow(QMainWindow):
         # 全局「重新识别盘位」：放在列表正上方（以前藏在底部设置区，用户找不到）。
         # 作用：安全弹出会卸载该盘位的 USB 桥节点，把盘插回同一盘位后 Windows 不会
         # 自动重建，也不发设备事件；点此让 Windows 重新枚举盘位。
-        self.reactivate_btn = QPushButton("重新识别盘位（不是刷新）")
+        self.reactivate_btn = QPushButton("重新识别全部槽位")
         self.reactivate_btn.setToolTip(
             "安全弹出后把硬盘插回**同一盘位**，如果系统/本程序没有识别到它，\n"
             "点此让 Windows 重新枚举该盘位（重新挂载被卸载的 USB 桥节点）。\n"
@@ -692,7 +750,7 @@ class MainWindow(QMainWindow):
         self.refresh_btn.clicked.connect(self.on_refresh_clicked)
         self.settings_layout.addWidget(self.refresh_btn)
         self.refresh_warning = QLabel(
-            "注意区分：列表上方的「重新识别盘位」是让 Windows 重新挂载被弹出的盘位"
+            "注意区分：列表上方的「重新识别全部槽位」是让 Windows 重新挂载被弹出的盘位"
             "（用于「弹出后插回却认不到」）；本按钮（刷新硬盘状态）只是重新读取 SMART "
             "健康数据，无法恢复被弹出的盘位。")
         self.refresh_warning.setWordWrap(True)
@@ -1383,13 +1441,23 @@ class MainWindow(QMainWindow):
         # 0. 按槽位显示（v1.3.95）：把"已知但当前不在位"的槽位补成占位行，
         #    这样被安全弹出卸载的槽位仍然有行、可以选中并点「重新识别此盘位」。
         try:
-            placeholders = self.monitor_service.get_slot_placeholders(data)
+            slot_view = self.monitor_service.get_slot_view(data)
+            placeholders = slot_view.get("rows") or []
+            self._hidden_slot_rows = slot_view.get("hidden") or []
             if placeholders:
                 data = list(data) + placeholders
-                logging.info("界面补充 %d 个未在位槽位: %s", len(placeholders),
-                             [p["slot_id"] for p in placeholders])
+                logging.info("界面补充 %d 个可恢复槽位: %s", len(placeholders),
+                             [p.get("slot_key") for p in placeholders])
+            if self._hidden_slot_rows:
+                # 其余历史槽位折叠成一行，不再一长串占满侧栏
+                data = list(data) + [{
+                    "slot_summary": True, "hidden_count": len(self._hidden_slot_rows),
+                    "index": None, "sort_index": 9500, "is_removable": False,
+                    "managed_id": "", "pnp_id": "", "serial": "",
+                    "model": "", "status": "",
+                }]
         except Exception as exc:
-            logging.warning("补充槽位占位行失败: %s", exc)
+            logging.warning("补充槽位行失败: %s", exc)
 
         # 1. 排序：外置硬盘在前，内置硬盘在后。同一类别按物理索引排序。
         # sorted() 是稳定的，所以我们可以先按索引排，再按是否可移动排（取反，True=0, False=1）
@@ -1409,6 +1477,28 @@ class MainWindow(QMainWindow):
         self.sidebar.clear()
         self._whitelist_checkboxes = {}
         for disk in data:
+            if disk.get("slot_summary"):
+                item = QListWidgetItem()
+                item.setData(Qt.UserRole, disk)
+                item.setSizeHint(QSize(310, 62))
+                self.sidebar.addItem(item)
+                summary_widget = QWidget()
+                summary_layout = QHBoxLayout(summary_widget)
+                summary_layout.setContentsMargins(12, 8, 12, 8)
+                summary_layout.setSpacing(10)
+                summary_label = QLabel(f"历史槽位 {disk.get('hidden_count', 0)} 个")
+                summary_label.setStyleSheet("color: #8f9bac; font-size: 13px;")
+                summary_btn = QPushButton("查看")
+                summary_btn.setFixedSize(72, 30)
+                summary_btn.setStyleSheet(
+                    "QPushButton { background:#333333; color:#dddddd; border:1px solid #555;"
+                    " border-radius:4px; font-size:12px; }"
+                    "QPushButton:hover { background:#444444; }")
+                summary_btn.clicked.connect(lambda *_: self._open_slot_history())
+                summary_layout.addWidget(summary_label, 1)
+                summary_layout.addWidget(summary_btn, 0)
+                self.sidebar.setItemWidget(item, summary_widget)
+                continue
             model = disk.get("model", "Unknown")
             status = disk.get("status", "Unknown")
             is_removable = disk.get("is_removable", False)
@@ -1488,14 +1578,14 @@ class MainWindow(QMainWindow):
                 row_layout.addWidget(checkbox, 0, Qt.AlignVCenter)
             if slot_missing:
                 # 槽位行：直接在行内给一个「重新识别」按钮，不用先选中再去右边找
-                slot_action = QPushButton("重新识别")
+                slot_action = QPushButton("恢复槽位")
                 slot_action.setFixedSize(84, 34)
                 slot_action.setStyleSheet("""
                     QPushButton { background-color: #ffb300; color: #1a1a1a; border: none;
                                   border-radius: 4px; font-weight: bold; font-size: 12px; }
                     QPushButton:hover { background-color: #ffc233; }
                 """)
-                slot_action.setToolTip("让 Windows 重新枚举这个槽位（恢复被安全弹出卸载的盘位）")
+                slot_action.setToolTip("恢复该槽位：让 Windows 重新枚举这个盘位的设备节点（不是恢复盘内数据）")
                 slot_action.clicked.connect(
                     lambda *_args, row=item, row_data=disk:
                     self._reactivate_slot_from_row(row, row_data))
@@ -1523,13 +1613,42 @@ class MainWindow(QMainWindow):
         if self.sidebar.currentItem():
             self.on_disk_selected(self.sidebar.currentItem())
 
+    def _refresh_slot_list(self):
+        """槽位记录变化后刷新侧栏（只传真实磁盘行，槽位行由 monitor 重新计算）。"""
+        rows = [row for row in (self.disk_data or [])
+                if not row.get("slot_missing") and not row.get("slot_summary")]
+        if rows:
+            self.handle_data_update(rows)
+
+    def _open_slot_history(self):
+        rows = list(getattr(self, "_hidden_slot_rows", []) or [])
+        if not rows:
+            QMessageBox.information(self, "历史槽位", "没有其他历史槽位记录。")
+            return
+        dialog = SlotHistoryDialog(rows, self._restore_hidden_slot,
+                                   self._remove_hidden_slot, self)
+        dialog.exec()
+
+    def _restore_hidden_slot(self, row):
+        self.on_reactivate_clicked(slot_id=row.get("slot_key") or row.get("slot_id"),
+                                   slot_row=row)
+
+    def _remove_hidden_slot(self, row):
+        key = row.get("slot_key") or row.get("slot_id")
+        try:
+            self.monitor_service.remove_slot_record(key)
+        finally:
+            self._refresh_slot_list()
+
     def _reactivate_slot_from_row(self, item, disk):
         """槽位行内的「重新识别」按钮：直接恢复该槽位。"""
         try:
             self.sidebar.setCurrentItem(item)
         except Exception:
             pass
-        slot_id = (disk or {}).get("slot_id") or (disk or {}).get("managed_id")
+        slot_id = ((disk or {}).get("slot_key")
+                   or (disk or {}).get("slot_id")
+                   or (disk or {}).get("managed_id"))
         self.on_reactivate_clicked(slot_id=slot_id, slot_row=disk)
 
     def _select_disk_row(self, item):
@@ -1658,7 +1777,7 @@ class MainWindow(QMainWindow):
         if self._eject_active is not None:
             QMessageBox.warning(self, "操作进行中", "弹出事务尚未结束，请稍后再试。")
             return
-        self.reactivate_btn.setText("正在重新识别盘位...")
+        self.reactivate_btn.setText("正在重新识别全部槽位...")
         self.reactivate_btn.setEnabled(False)
         target = f"槽位 {slot_id}" if slot_id else "全部盘位"
         self.status_label.setText(f"正在让 Windows 重新枚举{target}（可能需要几秒）...")
@@ -1682,7 +1801,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_reactivate_done(self, result):
-        self.reactivate_btn.setText("重新识别盘位（不是刷新）")
+        self.reactivate_btn.setText("重新识别全部槽位")
         self.reactivate_btn.setEnabled(True)
         # 按当前选中行重新计算按钮可用状态（占位槽位/内置盘不同）
         current = self.sidebar.currentItem()
@@ -1697,6 +1816,7 @@ class MainWindow(QMainWindow):
         if requested_slot:
             if result.get("slot_present"):
                 self.status_label.setText("槽位已恢复，正在读取硬盘信息…")
+                self._refresh_slot_list()
                 self.show_notification("槽位已恢复", "该槽位已被系统重新识别，正在读取硬盘信息。")
                 QMessageBox.information(
                     self, "槽位已恢复",
@@ -2025,7 +2145,14 @@ class MainWindow(QMainWindow):
             self.current_disk_managed = False
             return
         
-        disk = item.data(Qt.UserRole)
+        disk = item.data(Qt.UserRole) or {}
+        if disk.get("slot_summary"):
+            self.title_label.setText(f"历史槽位 · {disk.get('hidden_count', 0)} 个")
+            self.status_label.setText("点击列表中的「查看」打开历史槽位，可恢复或清除记录")
+            self.spin_down_button.setEnabled(False)
+            self.eject_button.setEnabled(False)
+            self.current_disk_managed = False
+            return
         from src.core.disk_whitelist import is_external_disk
         is_managed = (is_external_disk(disk) and
                       disk.get("managed_id") in self.config_manager.get_managed_disk_whitelist())
